@@ -65,6 +65,31 @@ export async function applyMigrations(
         GRANT SELECT, INSERT, UPDATE ON TABLE branches, users TO ${escapedRole};
         GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE sessions TO ${escapedRole};
       `);
+
+      // Grant Slice 2 tables if present (no DELETE or TRUNCATE)
+      const slice2Tables = [
+        'subjects',
+        'groups',
+        'students',
+        'group_teacher_assignments',
+        'group_memberships',
+        'lessons',
+      ];
+      for (const tbl of slice2Tables) {
+        const exists = await client.query<{ exists: boolean }>(
+          `SELECT EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = 'public' AND table_name = $1
+          ) AS exists`,
+          [tbl],
+        );
+        if (exists.rows[0]?.exists) {
+          await client.query(`
+            REVOKE ALL ON TABLE "${tbl}" FROM ${escapedRole};
+            GRANT SELECT, INSERT, UPDATE ON TABLE "${tbl}" TO ${escapedRole};
+          `);
+        }
+      }
     }
 
     return applied;

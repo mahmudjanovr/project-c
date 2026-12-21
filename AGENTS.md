@@ -13,6 +13,11 @@ Modular monolith. Server-side sessions, HttpOnly cookies, Argon2id, CSRF/Origin 
 - Do not invent business rules or coin amounts. If a rule is missing, ask.
 - No fake data in the UI. Demo data comes from a seed script.
 - No hardcoded passwords or secrets. Keep `.env.example` only.
+- Commit after every meaningful change (one migration, module or fix), not once per slice. Use Conventional Commits, in English.
+- Run typecheck and tests before each commit; never commit failing code.
+- Never commit `.env`, secrets, database files or `node_modules`. Check `git status` first.
+- Push after each commit. Never force push or rewrite pushed history.
+- Work on a branch per slice and merge into `main` when its tests pass.
 
 ## Roles
 | Role | Scope | Coin EARN | Coin SPEND |
@@ -68,6 +73,7 @@ Modular monolith. Server-side sessions, HttpOnly cookies, Argon2id, CSRF/Origin 
 ## Not decided yet: ask before implementing
 - Control over SPEND made by TEACHER.
 - Transfer activation date, cancellation, and transfer across subjects.
+- Moving a student to another branch (out of scope for Slice 2; decide before transfer slice).
 - Coins of a student removed without transfer.
 - Coin amounts, and whether a correction may make a balance negative.
 - Who may correct attendance after the lock.

@@ -5,6 +5,10 @@ import type { DbClient } from './db/client.js';
 import { registerAuditRoutes } from './modules/audit/audit.routes.js';
 import { registerAuthRoutes } from './modules/auth/auth.routes.js';
 import { registerBranchRoutes } from './modules/branches/branches.routes.js';
+import { registerGroupRoutes } from './modules/groups/groups.routes.js';
+import { registerLessonRoutes } from './modules/lessons/lessons.routes.js';
+import { registerStudentRoutes } from './modules/students/students.routes.js';
+import { registerSubjectRoutes } from './modules/subjects/subjects.routes.js';
 import { registerUserRoutes } from './modules/users/users.routes.js';
 import { createCsrfOriginHook } from './security/csrf.js';
 import { LoginRateLimiter } from './security/rate-limit.js';
@@ -53,6 +57,10 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   await registerBranchRoutes(app);
   await registerUserRoutes(app);
   await registerAuditRoutes(app);
+  await registerSubjectRoutes(app);
+  await registerStudentRoutes(app);
+  await registerGroupRoutes(app);
+  await registerLessonRoutes(app);
 
   return app;
 }

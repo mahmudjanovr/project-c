@@ -1,11 +1,13 @@
 import {
   bigserial,
   boolean,
+  date,
   index,
   jsonb,
   pgEnum,
   pgTable,
   text,
+  time,
   timestamp,
   uuid,
 } from 'drizzle-orm/pg-core';
@@ -20,7 +22,15 @@ export const USER_ROLES = [
 
 export type UserRole = (typeof USER_ROLES)[number];
 
+export const SCHEDULE_DAYS = ['ODD', 'EVEN'] as const;
+export type ScheduleDays = (typeof SCHEDULE_DAYS)[number];
+
+export const LESSON_STATUSES = ['SCHEDULED', 'COMPLETED', 'CANCELLED', 'RESCHEDULED'] as const;
+export type LessonStatus = (typeof LESSON_STATUSES)[number];
+
 export const userRoleEnum = pgEnum('user_role', USER_ROLES);
+export const scheduleDaysEnum = pgEnum('schedule_days', SCHEDULE_DAYS);
+export const lessonStatusEnum = pgEnum('lesson_status', LESSON_STATUSES);
 
 export const branches = pgTable('branches', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -95,3 +105,115 @@ export type Branch = typeof branches.$inferSelect;
 export type User = typeof users.$inferSelect;
 export type Session = typeof sessions.$inferSelect;
 export type AuditLog = typeof auditLogs.$inferSelect;
+
+export const subjects = pgTable('subjects', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  name: text('name').notNull().unique(),
+  isActive: boolean('is_active').notNull().default(true),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const groups = pgTable(
+  'groups',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    branchId: uuid('branch_id')
+      .notNull()
+      .references(() => branches.id, { onDelete: 'restrict' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'restrict' }),
+    name: text('name').notNull(),
+    scheduleDays: scheduleDaysEnum('schedule_days').notNull(),
+    startTime: time('start_time').notNull(),
+    endTime: time('end_time').notNull(),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_groups_branch_id').on(table.branchId),
+    index('idx_groups_subject_id').on(table.subjectId),
+  ],
+);
+
+export const students = pgTable(
+  'students',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    branchId: uuid('branch_id')
+      .notNull()
+      .references(() => branches.id, { onDelete: 'restrict' }),
+    fullName: text('full_name').notNull(),
+    phone: text('phone'),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_students_branch_id').on(table.branchId)],
+);
+
+export const groupTeacherAssignments = pgTable(
+  'group_teacher_assignments',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    groupId: uuid('group_id')
+      .notNull()
+      .references(() => groups.id, { onDelete: 'restrict' }),
+    teacherId: uuid('teacher_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    effectiveFrom: timestamp('effective_from', { withTimezone: true }).notNull(),
+    effectiveTo: timestamp('effective_to', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_gta_group_id').on(table.groupId),
+    index('idx_gta_teacher_id').on(table.teacherId),
+  ],
+);
+
+export const groupMemberships = pgTable(
+  'group_memberships',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    branchId: uuid('branch_id').notNull(),
+    studentId: uuid('student_id').notNull(),
+    groupId: uuid('group_id').notNull(),
+    subjectId: uuid('subject_id').notNull(),
+    effectiveFrom: timestamp('effective_from', { withTimezone: true }).notNull(),
+    effectiveTo: timestamp('effective_to', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_gm_group_id').on(table.groupId),
+    index('idx_gm_student_id').on(table.studentId),
+    index('idx_gm_branch_id').on(table.branchId),
+  ],
+);
+
+export const lessons = pgTable(
+  'lessons',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    groupId: uuid('group_id')
+      .notNull()
+      .references(() => groups.id, { onDelete: 'restrict' }),
+    lessonDate: date('lesson_date', { mode: 'string' }).notNull(),
+    scheduledStartAt: timestamp('scheduled_start_at', { withTimezone: true }).notNull(),
+    scheduledEndAt: timestamp('scheduled_end_at', { withTimezone: true }).notNull(),
+    status: lessonStatusEnum('status').notNull().default('SCHEDULED'),
+    rescheduledFromLessonId: uuid('rescheduled_from_lesson_id'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_lessons_group_date').on(table.groupId, table.lessonDate)],
+);
+
+export type Subject = typeof subjects.$inferSelect;
+export type Group = typeof groups.$inferSelect;
+export type Student = typeof students.$inferSelect;
+export type GroupTeacherAssignment = typeof groupTeacherAssignments.$inferSelect;
+export type GroupMembership = typeof groupMemberships.$inferSelect;
+export type Lesson = typeof lessons.$inferSelect;
