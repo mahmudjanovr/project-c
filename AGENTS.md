@@ -16,71 +16,72 @@ Modular monolith. Server-side sessions, HttpOnly cookies, Argon2id, CSRF/Origin 
 - Commit after every meaningful change (one migration, module or fix), not once per slice. Use Conventional Commits, in English.
 - Run typecheck and tests before each commit; never commit failing code.
 - Never commit `.env`, secrets, database files or `node_modules`. Check `git status` first.
-- Push after each commit. Never force push or rewrite pushed history.
+- Never push to remote unless explicitly requested. Never force push or rewrite published history.
 - Work on a branch per slice and merge into `main` when its tests pass.
 
 ## Roles
-| Role | Scope | Coin EARN | Coin SPEND |
-| --- | --- | --- | --- |
-| SYSTEM_ADMIN | all branches | yes | yes |
-| TOP_MANAGER | all branches | yes | yes |
-| MANAGER | all branches | yes | yes |
-| BRANCH_ADMIN | own branch | no | all groups of own branch |
-| TEACHER | assigned groups | yes | assigned groups |
+Internal staff-only system. Students are managed business entities, never authenticated users (no STUDENT role, no student login or portal).
 
-- Only SYSTEM_ADMIN manages accounts and roles.
-- SYSTEM_ADMIN and TOP_MANAGER manage branches.
-- MANAGER is operational.
-- BRANCH_ADMIN must have a `branch_id` (enforced via PostgreSQL CHECK).
-- TEACHER does not require `branch_id`; scope comes from group assignments.
-- Every route checks role and scope on the server.
+Exactly four application roles (`MANAGER` is excluded):
+| Role | Scope |
+| --- | --- |
+| SYSTEM_ADMIN | all branches (global administrative authority) |
+| TOP_MANAGER | all branches (equivalent permissions to SYSTEM_ADMIN) |
+| BRANCH_ADMIN | own branch only (students, groups, branch subjects, branch teachers, branch operations) |
+| TEACHER | own branch, assigned groups only |
+
+- SYSTEM_ADMIN and TOP_MANAGER have equivalent global permissions across all branches.
+- BRANCH_ADMIN manages students, groups, branch subjects, and TEACHER accounts within their own branch only.
+- BRANCH_ADMIN and TEACHER must each have a non-null `branch_id` (enforced via PostgreSQL CHECK).
+- SYSTEM_ADMIN and TOP_MANAGER have `branch_id = NULL`.
+- Every route enforces role and branch scope on the server; never trust client-provided branch identifiers.
 
 ## Authentication & Security
 - Server-side sessions with HttpOnly cookies, Argon2id password hashing, and CSRF/Origin checks.
 - Login is rate limited by IP and by email.
 - First SYSTEM_ADMIN is created via a one-time CLI command with no default password.
 
-## Groups and students
+## Groups, subjects, and students
+- Each subject belongs to exactly one branch (`subjects.branch_id NOT NULL`). Subjects are not a global shared catalog.
+- A group can only reference a subject belonging to the same branch (enforced via PostgreSQL composite FK).
 - A group has a schedule: `ODD` (Mon/Wed/Fri) or `EVEN` (Tue/Thu/Sat), with start and end time. Lessons are generated from the group schedule.
-- A group has exactly one active teacher. A teacher may have many groups.
-- Actual lesson times of a teacher or a student must not overlap. Back-to-back is allowed.
-- A student may join several groups of different subjects, only one group per subject.
+- A group has exactly one active teacher belonging to the same branch. A teacher may have many groups within their branch.
+- Actual lesson intervals `[scheduled_start_at, scheduled_end_at)` of a teacher or a student must not overlap. Adjacent back-to-back intervals are allowed.
+- A student belongs to one branch at a time and may join several groups of different subjects in that branch, only one group per subject.
 - TEACHER cannot add, remove or transfer students.
-- Teacher assignment and membership history is never deleted.
+- Teacher assignment, group membership, and branch membership history is never deleted.
 
-## Coins
+## Coins (EARN-only)
+- Coin economy is strictly EARN-only. There is NO SPEND functionality, endpoint, permission, or UI.
 - Balance is kept per student per group: every ledger row has `group_id`.
-- Append-only ledger. Balance = SUM(amount). Fix mistakes with a reversing row.
-- Idempotency key on every write, plus a unique business key so one event cannot pay twice.
-- SPEND locks the balance row and never goes below zero.
-- Transfer: coins in the old group are blocked (no SPEND by anyone) until the transfer activates, then move atomically as a TRANSFER_OUT / TRANSFER_IN pair. History stays. Never count coins twice.
+- Append-only ledger. Balance = SUM(amount). Prevent duplicate issuance with idempotency keys and unique business keys.
+- Transfer: coins in the old group are temporarily blocked until the transfer activates; historical coin transactions remain preserved and coins are never counted twice.
 
 ## Attendance
 - Statuses: PRESENT, ABSENT, LATE, EXCUSED.
-- Any lesson dated today or yesterday (Asia/Tashkent) stays editable. Locked after that.
-- No marking before the lesson starts.
+- Only TEACHER and the relevant branch's BRANCH_ADMIN may mark and edit attendance. SYSTEM_ADMIN does not mark or edit ordinary attendance.
+- Attendance remains editable until 24 hours after the lesson's `scheduled_end_at` (Asia/Tashkent).
+- At the 24-hour deadline, the system performs one finalization attempt: reads final attendance, issues attendance-based coin transactions once, and permanently locks attendance and related coin records.
+- Missing attendance stays unmarked (never auto-converted to ABSENT). No post-deadline retries, corrections, or coin adjustments.
 - Percentage = (PRESENT + LATE) / (PRESENT + LATE + ABSENT). Zero denominator = N/A.
-- Every edit is audited.
+- Every pre-deadline edit is audited.
 
 ## Database invariants (enforce in PostgreSQL, not only in code)
-- Lock applies to INSERT and UPDATE of attendance and to lesson EARN.
-- EARN requires `lesson_id` and an effective status of PRESENT or LATE.
-- Changing a status to ABSENT or EXCUSED reverses the attendance coins in the same transaction.
-- Lesson date and group are immutable. No DELETE on lessons, attendance, ledger or audit.
+- Cross-branch teacher, student, and subject assignments are blocked in PostgreSQL.
+- Lock applies after the 24-hour finalization deadline; finalized attendance and coin records are permanently immutable.
+- Lesson date and group are immutable. No DELETE on subjects, groups, students, memberships, teacher assignments, lessons, attendance, ledger, or audit.
 - `audit_logs` blocks UPDATE, DELETE, and TRUNCATE.
 - The app connects with a role that cannot UPDATE, DELETE, or TRUNCATE the ledger or audit tables.
 
 ## Not decided yet: ask before implementing
-- Control over SPEND made by TEACHER.
-- Transfer activation date, cancellation, and transfer across subjects.
-- Moving a student to another branch (out of scope for Slice 2; decide before transfer slice).
+- Exact coin amounts for PRESENT/LATE and any non-attendance EARN mechanisms.
+- Transfer activation date, cancellation, cross-subject transfer rules, and whether old-group coins move or remain frozen on activation.
 - Coins of a student removed without transfer.
-- Coin amounts, and whether a correction may make a balance negative.
-- Who may correct attendance after the lock.
+- Policy for referencing inactive branches/subjects/teachers/students/groups.
 
 ## Design
 - A working tool, not a generic dashboard. The attendance screen looks like a class register.
-- Past days visibly locked; only lessons dated today or yesterday (Asia/Tashkent) stay open. Keyboard: J/K move, P/A/L/E mark.
+- Finalized/locked lessons visibly locked; only lessons within the 24-hour post-end window (Asia/Tashkent) stay open. Keyboard: J/K move, P/A/L/E mark.
 - No gradient washes, emoji, identical card grids or decorative labels.
 - Gold color is used for coins only.
 
