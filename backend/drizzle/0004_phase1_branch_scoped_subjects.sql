@@ -40,6 +40,8 @@ BEGIN
       v_primary_branch := v_branch_ids[1];
       UPDATE subjects SET branch_id = v_primary_branch WHERE id = v_subj.id;
 
+      -- Controlled transactional update: drop & immediately re-validate composite FK around split
+      ALTER TABLE group_memberships DROP CONSTRAINT gm_group_same_branch_subject_fk;
       ALTER TABLE groups DISABLE TRIGGER groups_immutable_fields;
       ALTER TABLE group_memberships DISABLE TRIGGER gm_enforce_rules;
 
@@ -59,6 +61,11 @@ BEGIN
 
       ALTER TABLE group_memberships ENABLE TRIGGER gm_enforce_rules;
       ALTER TABLE groups ENABLE TRIGGER groups_immutable_fields;
+      ALTER TABLE group_memberships
+        ADD CONSTRAINT gm_group_same_branch_subject_fk
+        FOREIGN KEY (branch_id, subject_id, group_id)
+        REFERENCES groups(branch_id, subject_id, id)
+        ON DELETE RESTRICT;
     END IF;
   END LOOP;
 END
