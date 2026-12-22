@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, notInArray } from 'drizzle-orm';
+import { and, asc, eq, gt, isNull, lte, notInArray, or } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
@@ -96,6 +96,10 @@ export async function registerLessonRoutes(app: FastifyInstance): Promise<void> 
     }
 
     if (actor.role === 'TEACHER') {
+      if (group.branchId !== actor.branchId) {
+        return reply.code(403).send({ error: 'FORBIDDEN' });
+      }
+      const now = new Date();
       const assigned = await app.db
         .select({ id: groupTeacherAssignments.id })
         .from(groupTeacherAssignments)
@@ -103,7 +107,11 @@ export async function registerLessonRoutes(app: FastifyInstance): Promise<void> 
           and(
             eq(groupTeacherAssignments.groupId, group.id),
             eq(groupTeacherAssignments.teacherId, actor.id),
-            isNull(groupTeacherAssignments.effectiveTo),
+            lte(groupTeacherAssignments.effectiveFrom, now),
+            or(
+              isNull(groupTeacherAssignments.effectiveTo),
+              gt(groupTeacherAssignments.effectiveTo, now),
+            ),
           ),
         )
         .limit(1);
@@ -123,7 +131,7 @@ export async function registerLessonRoutes(app: FastifyInstance): Promise<void> 
 
   app.post(
     '/api/groups/:id/lessons/generate',
-    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'MANAGER', 'BRANCH_ADMIN')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN')] },
     async (request, reply) => {
       const params = idParamSchema.safeParse(request.params);
       const parsed = generateLessonsSchema.safeParse(request.body);
@@ -220,7 +228,7 @@ export async function registerLessonRoutes(app: FastifyInstance): Promise<void> 
 
   app.post(
     '/api/groups/:id/lessons',
-    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'MANAGER', 'BRANCH_ADMIN')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN')] },
     async (request, reply) => {
       const params = idParamSchema.safeParse(request.params);
       const parsed = createLessonSchema.safeParse(request.body);
@@ -291,7 +299,7 @@ export async function registerLessonRoutes(app: FastifyInstance): Promise<void> 
 
   app.patch(
     '/api/lessons/:id',
-    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'MANAGER', 'BRANCH_ADMIN')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN')] },
     async (request, reply) => {
       const params = idParamSchema.safeParse(request.params);
       const parsed = updateLessonSchema.safeParse(request.body);

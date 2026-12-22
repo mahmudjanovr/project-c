@@ -32,8 +32,6 @@ describe('EduCore Slice 1 — Foundation, Auth, Branch Scope & Audit Immutabilit
 
   const topManagerEmail = 'top.manager@educore.uz';
   const topManagerPassword = randomPassword();
-  const managerEmail = 'manager@educore.uz';
-  const managerPassword = randomPassword();
   const branchAdminAEmail = 'branch.a@educore.uz';
   const branchAdminAPassword = randomPassword();
   const branchAdminBEmail = 'branch.b@educore.uz';
@@ -269,28 +267,29 @@ describe('EduCore Slice 1 — Foundation, Auth, Branch Scope & Audit Immutabilit
     expect(branchBRes.statusCode).toBe(201);
     branchBId = branchBRes.json().branch.id;
 
-    expect(
-      (
-        await createUser({
-          email: managerEmail,
-          fullName: 'Dilnoza Rahimova',
-          password: managerPassword,
-          role: 'MANAGER',
-        })
-      ).statusCode,
-    ).toBe(201);
+    // Obsolete MANAGER role is rejected by API validation and PostgreSQL enum
+    const managerRejectRes = await createUser({
+      email: 'manager@educore.uz',
+      fullName: 'Dilnoza Rahimova',
+      password: randomPassword(),
+      role: 'MANAGER',
+    });
+    expect(managerRejectRes.statusCode).toBe(400);
 
-    expect(
-      (
-        await createUser({
-          email: branchAdminAEmail,
-          fullName: 'Azizbek Tursunov',
-          password: branchAdminAPassword,
-          role: 'BRANCH_ADMIN',
-          branchId: branchAId,
-        })
-      ).statusCode,
-    ).toBe(201);
+    // TOP_MANAGER has equivalent user-management permissions to SYSTEM_ADMIN
+    const branchAdminARes = await app.inject({
+      method: 'POST',
+      url: '/api/users',
+      headers: { origin: ALLOWED_ORIGIN, cookie: topCookie },
+      payload: {
+        email: branchAdminAEmail,
+        fullName: 'Azizbek Tursunov',
+        password: branchAdminAPassword,
+        role: 'BRANCH_ADMIN',
+        branchId: branchAId,
+      },
+    });
+    expect(branchAdminARes.statusCode).toBe(201);
 
     expect(
       (
@@ -317,12 +316,20 @@ describe('EduCore Slice 1 — Foundation, Auth, Branch Scope & Audit Immutabilit
 
   it('enforces role permissions and strict branch isolation', async () => {
     const topCookie = await loginAs(topManagerEmail, topManagerPassword);
-    const managerCookie = await loginAs(managerEmail, managerPassword);
     const branchACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
     const teacherACookie = await loginAs(teacherAEmail, teacherAPassword);
 
-    // Only SYSTEM_ADMIN manages accounts and roles
-    for (const cookie of [topCookie, managerCookie, branchACookie, teacherACookie]) {
+    // TOP_MANAGER can list users just like SYSTEM_ADMIN
+    const topUsersRes = await app.inject({
+      method: 'GET',
+      url: '/api/users',
+      headers: { cookie: topCookie },
+    });
+    expect(topUsersRes.statusCode).toBe(200);
+    expect(topUsersRes.json().items.length).toBeGreaterThanOrEqual(5);
+
+    // BRANCH_ADMIN cannot create non-TEACHER accounts, and TEACHER cannot create any accounts
+    for (const cookie of [branchACookie, teacherACookie]) {
       const res = await app.inject({
         method: 'POST',
         url: '/api/users',
@@ -331,14 +338,15 @@ describe('EduCore Slice 1 — Foundation, Auth, Branch Scope & Audit Immutabilit
           email: `unauth.${crypto.randomBytes(3).toString('hex')}@educore.uz`,
           fullName: 'Ruxsatsiz',
           password: randomPassword(),
-          role: 'MANAGER',
+          role: 'BRANCH_ADMIN',
+          branchId: branchAId,
         },
       });
       expect(res.statusCode).toBe(403);
     }
 
-    // MANAGER, BRANCH_ADMIN, TEACHER cannot manage branches
-    for (const cookie of [managerCookie, branchACookie, teacherACookie]) {
+    // BRANCH_ADMIN and TEACHER cannot manage branches
+    for (const cookie of [branchACookie, teacherACookie]) {
       const res = await app.inject({
         method: 'POST',
         url: '/api/branches',
@@ -442,7 +450,7 @@ describe('EduCore Slice 1 — Foundation, Auth, Branch Scope & Audit Immutabilit
         url: '/api/auth/login',
         remoteAddress: `10.0.0.${i}`,
         headers: { origin: ALLOWED_ORIGIN },
-        payload: { email: managerEmail, password: 'WrongPassword123!' },
+        payload: { email: topManagerEmail, password: 'WrongPassword123!' },
       });
       expect(res.statusCode).toBe(401);
     }
@@ -452,7 +460,7 @@ describe('EduCore Slice 1 — Foundation, Auth, Branch Scope & Audit Immutabilit
       url: '/api/auth/login',
       remoteAddress: '10.0.0.99',
       headers: { origin: ALLOWED_ORIGIN },
-      payload: { email: managerEmail, password: managerPassword },
+      payload: { email: topManagerEmail, password: topManagerPassword },
     });
     expect(emailBlocked.statusCode).toBe(429);
     expect(emailBlocked.json().reason).toBe('EMAIL_LIMIT');
@@ -484,41 +492,30 @@ describe('EduCore Slice 1 — Foundation, Auth, Branch Scope & Audit Immutabilit
     expect(Number(ipBlocked.headers['retry-after'])).toBeGreaterThan(0);
   });
 
-  it('allows TEACHER with branch_id = NULL in PostgreSQL and API', async () => {
-    const adminCookie = await loginAs(adminEmail, adminPassword);
-    const teacherNoBranchEmail = 'teacher.nobranch@educore.uz';
-    const teacherNoBranchPassword = randomPassword();
+  it('rejects TEACHER with branch_id = NULL in PostgreSQL and API', async () => {
+    await expect(
+      pgCtx.adminPool.query(
+        `INSERT INTO users (email, full_name, password_hash, role, branch_id)
+         VALUES ($1, $2, $3, 'TEACHER', NULL)`,
+        ['teacher.nobranch.sql@educore.uz', 'Filiallarsiz Ustoz', 'dummyhash'],
+      ),
+    ).rejects.toMatchObject({ code: '23514' });
 
+    const adminCookie = await loginAs(adminEmail, adminPassword);
     const createRes = await app.inject({
       method: 'POST',
       url: '/api/users',
       headers: { origin: ALLOWED_ORIGIN, cookie: adminCookie },
       payload: {
-        email: teacherNoBranchEmail,
+        email: 'teacher.nobranch@educore.uz',
         fullName: 'Guruh Ustoz',
-        password: teacherNoBranchPassword,
+        password: randomPassword(),
         role: 'TEACHER',
         branchId: null,
       },
     });
-    expect(createRes.statusCode).toBe(201);
-    expect(createRes.json().user.branchId).toBeNull();
-
-    const teacherCookie = await loginAs(teacherNoBranchEmail, teacherNoBranchPassword);
-    const branchesRes = await app.inject({
-      method: 'GET',
-      url: '/api/branches',
-      headers: { cookie: teacherCookie },
-    });
-    expect(branchesRes.statusCode).toBe(200);
-    expect(branchesRes.json().items).toEqual([]);
-
-    const denyBranchRes = await app.inject({
-      method: 'GET',
-      url: `/api/branches/${branchAId}`,
-      headers: { cookie: teacherCookie },
-    });
-    expect(denyBranchRes.statusCode).toBe(403);
+    expect(createRes.statusCode).toBe(400);
+    expect(createRes.json().error).toBe('ROLE_BRANCH_CONSTRAINT_VIOLATION');
   });
 
   it('enforces Secure session cookie in production and rejects COOKIE_SECURE=false', async () => {

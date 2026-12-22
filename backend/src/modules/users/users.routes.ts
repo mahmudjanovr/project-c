@@ -1,4 +1,4 @@
-import { asc, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { branches, sessions, USER_ROLES, users } from '../../db/schema.js';
@@ -37,17 +37,17 @@ const idParamSchema = z.object({
   id: z.string().uuid(),
 });
 
-function getPgCode(err: unknown): string | undefined {
-  if (typeof err === 'object' && err !== null && 'code' in err) {
-    return (err as { code?: string }).code;
+function getPgError(err: unknown): { code?: string; message?: string } {
+  if (typeof err === 'object' && err !== null) {
+    return err as { code?: string; message?: string };
   }
-  return undefined;
+  return {};
 }
 
 export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/api/users',
-    { preHandler: [requireRoles('SYSTEM_ADMIN', 'BRANCH_ADMIN')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN')] },
     async (request, reply) => {
       const actor = request.authUser!;
 
@@ -78,7 +78,7 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
 
   app.post(
     '/api/users',
-    { preHandler: [requireRoles('SYSTEM_ADMIN')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN')] },
     async (request, reply) => {
       const parsed = createUserSchema.safeParse(request.body);
       if (!parsed.success) {
@@ -89,8 +89,28 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const actor = request.authUser!;
+      if (actor.role === 'BRANCH_ADMIN') {
+        if (parsed.data.role !== 'TEACHER') {
+          return reply.code(403).send({
+            error: 'FORBIDDEN',
+            message: 'Filial administratori faqat o‘qituvchi hisoblarini yarata oladi.',
+          });
+        }
+        if (
+          parsed.data.branchId !== undefined &&
+          parsed.data.branchId !== null &&
+          parsed.data.branchId !== actor.branchId
+        ) {
+          return reply.code(403).send({
+            error: 'FORBIDDEN',
+            message: 'Boshqa filial uchun o‘qituvchi yaratish taqiqlangan.',
+          });
+        }
+      }
+
       const normalizedEmail = parsed.data.email.toLowerCase();
-      const branchId = parsed.data.branchId ?? null;
+      const branchId =
+        actor.role === 'BRANCH_ADMIN' ? actor.branchId! : (parsed.data.branchId ?? null);
       const passwordHash = await hashPassword(parsed.data.password);
 
       try {
@@ -139,7 +159,7 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
 
         return reply.code(201).send({ user: created });
       } catch (err) {
-        const code = getPgCode(err);
+        const { code } = getPgError(err);
         if (code === '23505') {
           return reply.code(409).send({
             error: 'EMAIL_EXISTS',
@@ -159,7 +179,7 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
 
   app.patch(
     '/api/users/:id',
-    { preHandler: [requireRoles('SYSTEM_ADMIN')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN')] },
     async (request, reply) => {
       const params = idParamSchema.safeParse(request.params);
       const parsed = updateUserSchema.safeParse(request.body);
@@ -172,23 +192,59 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
 
       const actor = request.authUser!;
 
+      if (actor.role === 'BRANCH_ADMIN') {
+        if (parsed.data.role !== undefined && parsed.data.role !== 'TEACHER') {
+          return reply.code(403).send({
+            error: 'FORBIDDEN',
+            message: 'Filial administratori foydalanuvchi rolini o‘zgartira olmaydi.',
+          });
+        }
+
+        if (parsed.data.branchId !== undefined && parsed.data.branchId !== actor.branchId) {
+          return reply.code(403).send({
+            error: 'FORBIDDEN',
+            message: 'Filial administratori o‘qituvchini boshqa filialga o‘tkaza olmaydi.',
+          });
+        }
+      }
+
       try {
-        const updated = await app.db.transaction(async (tx) => {
+        const result = await app.db.transaction(async (tx) => {
           const existingRows = await tx
             .select()
             .from(users)
             .where(eq(users.id, params.data.id))
+            .for('no key update')
             .limit(1);
 
           const existing = existingRows[0];
           if (!existing) {
-            return null;
+            return { status: 'NOT_FOUND' as const };
+          }
+
+          if (
+            actor.role === 'BRANCH_ADMIN' &&
+            (existing.role !== 'TEACHER' || existing.branchId !== actor.branchId)
+          ) {
+            return {
+              status: 'FORBIDDEN' as const,
+              message: 'Filial administratori faqat o‘z filialidagi o‘qituvchilarni tahrirlay oladi.',
+            };
           }
 
           const nextRole = parsed.data.role ?? existing.role;
           const nextBranchId =
             parsed.data.branchId !== undefined ? parsed.data.branchId : existing.branchId;
           const nextIsActive = parsed.data.isActive ?? existing.isActive;
+
+          const updateWhere =
+            actor.role === 'BRANCH_ADMIN'
+              ? and(
+                  eq(users.id, params.data.id),
+                  eq(users.role, 'TEACHER'),
+                  eq(users.branchId, actor.branchId!),
+                )
+              : eq(users.id, params.data.id);
 
           const [user] = await tx
             .update(users)
@@ -199,7 +255,7 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
               isActive: nextIsActive,
               updatedAt: new Date(),
             })
-            .where(eq(users.id, params.data.id))
+            .where(updateWhere)
             .returning({
               id: users.id,
               email: users.email,
@@ -211,7 +267,10 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
             });
 
           if (!user) {
-            return null;
+            return {
+              status: 'FORBIDDEN' as const,
+              message: 'Filial administratori faqat o‘z filialidagi o‘qituvchilarni tahrirlay oladi.',
+            };
           }
 
           const shouldRevokeSessions =
@@ -242,16 +301,25 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
             requestId: request.id,
           });
 
-          return user;
+          return { status: 'OK' as const, user };
         });
 
-        if (!updated) {
+        if (result.status === 'NOT_FOUND') {
           return reply.code(404).send({ error: 'NOT_FOUND', message: 'Foydalanuvchi topilmadi.' });
         }
+        if (result.status === 'FORBIDDEN') {
+          return reply.code(403).send({ error: 'FORBIDDEN', message: result.message });
+        }
 
-        return reply.send({ user: updated });
+        return reply.send({ user: result.user });
       } catch (err) {
-        const code = getPgCode(err);
+        const { code, message } = getPgError(err);
+        if (code === '23514' && message?.includes('LAST_SYSTEM_ADMIN_PROTECTED')) {
+          return reply.code(409).send({
+            error: 'LAST_SYSTEM_ADMIN_PROTECTED',
+            message: 'Oxirgi faol tizim administratorini nofaol qilish yoki rolini o‘zgartirish mumkin emas.',
+          });
+        }
         if (code === '23514' || code === '23503') {
           return reply.code(400).send({
             error: 'ROLE_BRANCH_CONSTRAINT_VIOLATION',

@@ -4,7 +4,6 @@ import { ApiError, api, type AuthUser, type BranchItem, type UserRole } from './
 const ROLE_LABELS_UZ: Record<UserRole, string> = {
   SYSTEM_ADMIN: 'Tizim administratori',
   TOP_MANAGER: 'Bosh menejer',
-  MANAGER: 'Menejer',
   BRANCH_ADMIN: 'Filial administratori',
   TEACHER: 'O‘qituvchi',
 };

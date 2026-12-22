@@ -15,7 +15,6 @@ import {
 export const USER_ROLES = [
   'SYSTEM_ADMIN',
   'TOP_MANAGER',
-  'MANAGER',
   'BRANCH_ADMIN',
   'TEACHER',
 ] as const;
@@ -85,7 +84,7 @@ export const auditLogs = pgTable(
     id: bigserial('id', { mode: 'bigint' }).primaryKey(),
     occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
     actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'restrict' }),
-    actorRole: userRoleEnum('actor_role'),
+    actorRole: text('actor_role'),
     actorBranchId: uuid('actor_branch_id').references(() => branches.id, { onDelete: 'restrict' }),
     action: text('action').notNull(),
     entityType: text('entity_type').notNull(),
@@ -106,13 +105,20 @@ export type User = typeof users.$inferSelect;
 export type Session = typeof sessions.$inferSelect;
 export type AuditLog = typeof auditLogs.$inferSelect;
 
-export const subjects = pgTable('subjects', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  name: text('name').notNull().unique(),
-  isActive: boolean('is_active').notNull().default(true),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const subjects = pgTable(
+  'subjects',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    branchId: uuid('branch_id')
+      .notNull()
+      .references(() => branches.id, { onDelete: 'restrict' }),
+    name: text('name').notNull(),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_subjects_branch_id').on(table.branchId)],
+);
 
 export const groups = pgTable(
   'groups',
