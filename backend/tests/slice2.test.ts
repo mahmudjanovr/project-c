@@ -31,8 +31,8 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
 
   const adminEmail = 'sysadmin.s2@educore.uz';
   const adminPassword = randomPassword();
-  const managerEmail = 'manager.s2@educore.uz';
-  const managerPassword = randomPassword();
+  const topManagerEmail = 'top.manager.s2@educore.uz';
+  const topManagerPassword = randomPassword();
   const branchAdminAEmail = 'ba.a.s2@educore.uz';
   const branchAdminAPassword = randomPassword();
   const teacher1Email = 'teacher1.s2@educore.uz';
@@ -104,10 +104,10 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
     };
 
     await createUser({
-      email: managerEmail,
-      fullName: 'Menejer S2',
-      password: managerPassword,
-      role: 'MANAGER',
+      email: topManagerEmail,
+      fullName: 'Bosh Menejer S2',
+      password: topManagerPassword,
+      role: 'TOP_MANAGER',
     });
     await createUser({
       email: branchAdminAEmail,
@@ -121,14 +121,14 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
       fullName: 'Ustoz Bir',
       password: teacher1Password,
       role: 'TEACHER',
-      branchId: null,
+      branchId: branchAId,
     });
     teacher2Id = await createUser({
       email: teacher2Email,
       fullName: 'Ustoz Ikki',
       password: teacher2Password,
       role: 'TEACHER',
-      branchId: null,
+      branchId: branchAId,
     });
   });
 
@@ -150,15 +150,15 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
   }
 
   it('enforces role permissions for subjects, groups, students, and lessons', async () => {
-    const managerCookie = await loginAs(managerEmail, managerPassword);
+    const topManagerCookie = await loginAs(topManagerEmail, topManagerPassword);
     const branchACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
     const teacher1Cookie = await loginAs(teacher1Email, teacher1Password);
 
-    // Subjects: MANAGER allowed; BRANCH_ADMIN & TEACHER denied
+    // Subjects: TOP_MANAGER allowed; TEACHER denied
     const mathRes = await app.inject({
       method: 'POST',
       url: '/api/subjects',
-      headers: { origin: ALLOWED_ORIGIN, cookie: managerCookie },
+      headers: { origin: ALLOWED_ORIGIN, cookie: topManagerCookie },
       payload: { name: 'Matematika' },
     });
     expect(mathRes.statusCode).toBe(201);
@@ -167,7 +167,7 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
     const engRes = await app.inject({
       method: 'POST',
       url: '/api/subjects',
-      headers: { origin: ALLOWED_ORIGIN, cookie: managerCookie },
+      headers: { origin: ALLOWED_ORIGIN, cookie: topManagerCookie },
       payload: { name: 'Ingliz tili' },
     });
     expect(engRes.statusCode).toBe(201);
@@ -265,7 +265,7 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
     const gB1 = await app.inject({
       method: 'POST',
       url: '/api/groups',
-      headers: { origin: ALLOWED_ORIGIN, cookie: managerCookie },
+      headers: { origin: ALLOWED_ORIGIN, cookie: topManagerCookie },
       payload: {
         branchId: branchBId,
         subjectId: mathSubjectId,
@@ -291,7 +291,7 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
     const sB1 = await app.inject({
       method: 'POST',
       url: '/api/students',
-      headers: { origin: ALLOWED_ORIGIN, cookie: managerCookie },
+      headers: { origin: ALLOWED_ORIGIN, cookie: topManagerCookie },
       payload: { branchId: branchBId, fullName: 'Vali Aliyev' },
     });
     expect(sB1.statusCode).toBe(201);

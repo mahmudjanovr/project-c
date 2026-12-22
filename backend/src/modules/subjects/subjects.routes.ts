@@ -37,7 +37,7 @@ export async function registerSubjectRoutes(app: FastifyInstance): Promise<void>
 
   app.post(
     '/api/subjects',
-    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'MANAGER')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER')] },
     async (request, reply) => {
       const parsed = createSubjectSchema.safeParse(request.body);
       if (!parsed.success) {
@@ -82,7 +82,7 @@ export async function registerSubjectRoutes(app: FastifyInstance): Promise<void>
 
   app.patch(
     '/api/subjects/:id',
-    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'MANAGER')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER')] },
     async (request, reply) => {
       const params = idParamSchema.safeParse(request.params);
       const parsed = updateSubjectSchema.safeParse(request.body);

@@ -12,7 +12,7 @@ export async function registerAuditRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/api/audit-logs',
     {
-      preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'MANAGER', 'BRANCH_ADMIN')],
+      preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN')],
     },
     async (request, reply) => {
       const parsed = listQuerySchema.safeParse(request.query);

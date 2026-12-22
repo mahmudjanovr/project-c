@@ -15,7 +15,6 @@ import {
 export const USER_ROLES = [
   'SYSTEM_ADMIN',
   'TOP_MANAGER',
-  'MANAGER',
   'BRANCH_ADMIN',
   'TEACHER',
 ] as const;
@@ -85,7 +84,7 @@ export const auditLogs = pgTable(
     id: bigserial('id', { mode: 'bigint' }).primaryKey(),
     occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
     actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'restrict' }),
-    actorRole: userRoleEnum('actor_role'),
+    actorRole: text('actor_role'),
     actorBranchId: uuid('actor_branch_id').references(() => branches.id, { onDelete: 'restrict' }),
     action: text('action').notNull(),
     entityType: text('entity_type').notNull(),

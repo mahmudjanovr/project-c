@@ -1,7 +1,6 @@
 export type UserRole =
   | 'SYSTEM_ADMIN'
   | 'TOP_MANAGER'
-  | 'MANAGER'
   | 'BRANCH_ADMIN'
   | 'TEACHER';
 

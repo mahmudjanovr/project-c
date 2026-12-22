@@ -56,12 +56,6 @@ async function runSeed(): Promise<void> {
           branchName: null,
         },
         {
-          email: 'manager@educore.uz',
-          fullName: 'Dilnoza Rahimova',
-          role: 'MANAGER',
-          branchName: null,
-        },
-        {
           email: 'chilonzor.admin@educore.uz',
           fullName: 'Azizbek Tursunov',
           role: 'BRANCH_ADMIN',

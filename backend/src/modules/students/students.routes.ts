@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { groupMemberships, groupTeacherAssignments, students } from '../../db/schema.js';
@@ -7,7 +7,7 @@ import { requireAuth, requireRoles } from '../auth/auth.middleware.js';
 
 const createStudentSchema = z
   .object({
-    branchId: z.string().uuid(),
+    branchId: z.string().uuid().optional(),
     fullName: z.string().trim().min(2).max(150),
     phone: z.string().trim().min(5).max(30).nullable().optional(),
   })
@@ -41,13 +41,18 @@ export async function registerStudentRoutes(app: FastifyInstance): Promise<void>
     }
 
     if (actor.role === 'TEACHER') {
+      const now = new Date();
       const assignedGroups = await app.db
         .select({ groupId: groupTeacherAssignments.groupId })
         .from(groupTeacherAssignments)
         .where(
           and(
             eq(groupTeacherAssignments.teacherId, actor.id),
-            isNull(groupTeacherAssignments.effectiveTo),
+            lte(groupTeacherAssignments.effectiveFrom, now),
+            or(
+              isNull(groupTeacherAssignments.effectiveTo),
+              gt(groupTeacherAssignments.effectiveTo, now),
+            ),
           ),
         );
 
@@ -62,7 +67,9 @@ export async function registerStudentRoutes(app: FastifyInstance): Promise<void>
         .where(
           and(
             inArray(groupMemberships.groupId, groupIds),
-            isNull(groupMemberships.effectiveTo),
+            eq(groupMemberships.branchId, actor.branchId!),
+            lte(groupMemberships.effectiveFrom, now),
+            or(isNull(groupMemberships.effectiveTo), gt(groupMemberships.effectiveTo, now)),
           ),
         );
 
@@ -74,7 +81,7 @@ export async function registerStudentRoutes(app: FastifyInstance): Promise<void>
       const items = await app.db
         .select()
         .from(students)
-        .where(inArray(students.id, studentIds))
+        .where(and(inArray(students.id, studentIds), eq(students.branchId, actor.branchId!)))
         .orderBy(asc(students.fullName));
       return reply.send({ items });
     }
@@ -85,7 +92,7 @@ export async function registerStudentRoutes(app: FastifyInstance): Promise<void>
 
   app.post(
     '/api/students',
-    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'MANAGER', 'BRANCH_ADMIN')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN')] },
     async (request, reply) => {
       const parsed = createStudentSchema.safeParse(request.body);
       if (!parsed.success) {
@@ -93,10 +100,23 @@ export async function registerStudentRoutes(app: FastifyInstance): Promise<void>
       }
 
       const actor = request.authUser!;
-      if (actor.role === 'BRANCH_ADMIN' && parsed.data.branchId !== actor.branchId) {
+      if (
+        actor.role === 'BRANCH_ADMIN' &&
+        parsed.data.branchId !== undefined &&
+        parsed.data.branchId !== actor.branchId
+      ) {
         return reply.code(403).send({
           error: 'FORBIDDEN',
           message: 'Boshqa filialga o‘quvchi qo‘shish taqiqlangan.',
+        });
+      }
+
+      const targetBranchId =
+        actor.role === 'BRANCH_ADMIN' ? actor.branchId! : parsed.data.branchId;
+      if (!targetBranchId) {
+        return reply.code(400).send({
+          error: 'VALIDATION_ERROR',
+          message: 'Filial tanlanishi shart.',
         });
       }
 
@@ -104,7 +124,7 @@ export async function registerStudentRoutes(app: FastifyInstance): Promise<void>
         const [student] = await tx
           .insert(students)
           .values({
-            branchId: parsed.data.branchId,
+            branchId: targetBranchId,
             fullName: parsed.data.fullName,
             phone: parsed.data.phone ?? null,
           })
@@ -132,7 +152,7 @@ export async function registerStudentRoutes(app: FastifyInstance): Promise<void>
 
   app.patch(
     '/api/students/:id',
-    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'MANAGER', 'BRANCH_ADMIN')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN')] },
     async (request, reply) => {
       const params = idParamSchema.safeParse(request.params);
       const parsed = updateStudentSchema.safeParse(request.body);

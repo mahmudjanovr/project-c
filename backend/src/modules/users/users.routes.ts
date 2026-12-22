@@ -47,7 +47,7 @@ function getPgCode(err: unknown): string | undefined {
 export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/api/users',
-    { preHandler: [requireRoles('SYSTEM_ADMIN', 'BRANCH_ADMIN')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN')] },
     async (request, reply) => {
       const actor = request.authUser!;
 
@@ -78,7 +78,7 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
 
   app.post(
     '/api/users',
-    { preHandler: [requireRoles('SYSTEM_ADMIN')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN')] },
     async (request, reply) => {
       const parsed = createUserSchema.safeParse(request.body);
       if (!parsed.success) {
@@ -89,8 +89,28 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const actor = request.authUser!;
+      if (actor.role === 'BRANCH_ADMIN') {
+        if (parsed.data.role !== 'TEACHER') {
+          return reply.code(403).send({
+            error: 'FORBIDDEN',
+            message: 'Filial administratori faqat o‘qituvchi hisoblarini yarata oladi.',
+          });
+        }
+        if (
+          parsed.data.branchId !== undefined &&
+          parsed.data.branchId !== null &&
+          parsed.data.branchId !== actor.branchId
+        ) {
+          return reply.code(403).send({
+            error: 'FORBIDDEN',
+            message: 'Boshqa filial uchun o‘qituvchi yaratish taqiqlangan.',
+          });
+        }
+      }
+
       const normalizedEmail = parsed.data.email.toLowerCase();
-      const branchId = parsed.data.branchId ?? null;
+      const branchId =
+        actor.role === 'BRANCH_ADMIN' ? actor.branchId! : (parsed.data.branchId ?? null);
       const passwordHash = await hashPassword(parsed.data.password);
 
       try {
@@ -159,7 +179,7 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
 
   app.patch(
     '/api/users/:id',
-    { preHandler: [requireRoles('SYSTEM_ADMIN')] },
+    { preHandler: [requireRoles('SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN')] },
     async (request, reply) => {
       const params = idParamSchema.safeParse(request.params);
       const parsed = updateUserSchema.safeParse(request.body);
@@ -171,6 +191,44 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const actor = request.authUser!;
+
+      if (actor.role === 'BRANCH_ADMIN') {
+        const targetRows = await app.db
+          .select({
+            id: users.id,
+            role: users.role,
+            branchId: users.branchId,
+          })
+          .from(users)
+          .where(eq(users.id, params.data.id))
+          .limit(1);
+
+        const target = targetRows[0];
+        if (!target) {
+          return reply.code(404).send({ error: 'NOT_FOUND', message: 'Foydalanuvchi topilmadi.' });
+        }
+
+        if (target.role !== 'TEACHER' || target.branchId !== actor.branchId) {
+          return reply.code(403).send({
+            error: 'FORBIDDEN',
+            message: 'Filial administratori faqat o‘z filialidagi o‘qituvchilarni tahrirlay oladi.',
+          });
+        }
+
+        if (parsed.data.role !== undefined && parsed.data.role !== 'TEACHER') {
+          return reply.code(403).send({
+            error: 'FORBIDDEN',
+            message: 'Filial administratori foydalanuvchi rolini o‘zgartira olmaydi.',
+          });
+        }
+
+        if (parsed.data.branchId !== undefined && parsed.data.branchId !== actor.branchId) {
+          return reply.code(403).send({
+            error: 'FORBIDDEN',
+            message: 'Filial administratori o‘qituvchini boshqa filialga o‘tkaza olmaydi.',
+          });
+        }
+      }
 
       try {
         const updated = await app.db.transaction(async (tx) => {
