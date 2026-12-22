@@ -37,11 +37,11 @@ const idParamSchema = z.object({
   id: z.string().uuid(),
 });
 
-function getPgCode(err: unknown): string | undefined {
-  if (typeof err === 'object' && err !== null && 'code' in err) {
-    return (err as { code?: string }).code;
+function getPgError(err: unknown): { code?: string; message?: string } {
+  if (typeof err === 'object' && err !== null) {
+    return err as { code?: string; message?: string };
   }
-  return undefined;
+  return {};
 }
 
 export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
@@ -159,7 +159,7 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
 
         return reply.code(201).send({ user: created });
       } catch (err) {
-        const code = getPgCode(err);
+        const { code } = getPgError(err);
         if (code === '23505') {
           return reply.code(409).send({
             error: 'EMAIL_EXISTS',
@@ -313,7 +313,13 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
 
         return reply.send({ user: result.user });
       } catch (err) {
-        const code = getPgCode(err);
+        const { code, message } = getPgError(err);
+        if (code === '23514' && message?.includes('LAST_SYSTEM_ADMIN_PROTECTED')) {
+          return reply.code(409).send({
+            error: 'LAST_SYSTEM_ADMIN_PROTECTED',
+            message: 'Oxirgi faol tizim administratorini nofaol qilish yoki rolini o‘zgartirish mumkin emas.',
+          });
+        }
         if (code === '23514' || code === '23503') {
           return reply.code(400).send({
             error: 'ROLE_BRANCH_CONSTRAINT_VIOLATION',

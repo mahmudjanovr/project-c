@@ -807,4 +807,103 @@ describe('EduCore Phase 1 — RBAC, TOP_MANAGER Parity, Teacher & Subject Branch
     // Either BA ran first (200) before move or ran after move and was rejected (403)
     expect([200, 403]).toContain(baEdit.statusCode);
   });
+
+  it('M2: protects the last active SYSTEM_ADMIN against deactivation, demotion, and concurrent races', async () => {
+    const sysCookie = await loginAs(sysAdminEmail, sysAdminPassword);
+    const topCookie = await loginAs(topManagerEmail, topManagerPassword);
+
+    const sysRow = await pgCtx.appConn.pool.query<{ id: string }>(
+      `SELECT id FROM users WHERE email = $1`,
+      [sysAdminEmail],
+    );
+    const sysAdmin1Id = sysRow.rows[0]!.id;
+
+    // 1. Last active SYSTEM_ADMIN cannot self-deactivate
+    const selfDeactivate = await app.inject({
+      method: 'PATCH',
+      url: `/api/users/${sysAdmin1Id}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: sysCookie },
+      payload: { isActive: false },
+    });
+    expect(selfDeactivate.statusCode).toBe(409);
+    expect(selfDeactivate.json().error).toBe('LAST_SYSTEM_ADMIN_PROTECTED');
+
+    // 2. Last active SYSTEM_ADMIN cannot be demoted (even by TOP_MANAGER)
+    const demoteLast = await app.inject({
+      method: 'PATCH',
+      url: `/api/users/${sysAdmin1Id}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: topCookie },
+      payload: { role: 'TOP_MANAGER' },
+    });
+    expect(demoteLast.statusCode).toBe(409);
+    expect(demoteLast.json().error).toBe('LAST_SYSTEM_ADMIN_PROTECTED');
+
+    // 3. Create a second SYSTEM_ADMIN -> deactivating one succeeds, then the remaining one is protected
+    const sys2Email = 'sysadmin2.m2@educore.uz';
+    const sys2Password = randomPassword();
+    const createSys2 = await app.inject({
+      method: 'POST',
+      url: '/api/users',
+      headers: { origin: ALLOWED_ORIGIN, cookie: topCookie },
+      payload: {
+        email: sys2Email,
+        fullName: 'Second System Admin',
+        password: sys2Password,
+        role: 'SYSTEM_ADMIN',
+      },
+    });
+    expect(createSys2.statusCode).toBe(201);
+    const sysAdmin2Id = createSys2.json().user.id as string;
+
+    const deactivateSys2 = await app.inject({
+      method: 'PATCH',
+      url: `/api/users/${sysAdmin2Id}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: sysCookie },
+      payload: { isActive: false },
+    });
+    expect(deactivateSys2.statusCode).toBe(200);
+
+    // Reactivate sysAdmin2 and race concurrent deactivation of BOTH sysAdmin1 and sysAdmin2
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/users/${sysAdmin2Id}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: topCookie },
+          payload: { isActive: true },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const [deact1, deact2] = await Promise.all([
+      app.inject({
+        method: 'PATCH',
+        url: `/api/users/${sysAdmin1Id}`,
+        headers: { origin: ALLOWED_ORIGIN, cookie: topCookie },
+        payload: { isActive: false },
+      }),
+      app.inject({
+        method: 'PATCH',
+        url: `/api/users/${sysAdmin2Id}`,
+        headers: { origin: ALLOWED_ORIGIN, cookie: topCookie },
+        payload: { isActive: false },
+      }),
+    ]);
+
+    const statuses = [deact1.statusCode, deact2.statusCode].sort();
+    expect(statuses).toEqual([200, 409]);
+
+    const remainingActive = await pgCtx.appConn.pool.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM users WHERE role = 'SYSTEM_ADMIN' AND is_active = true`,
+    );
+    expect(Number(remainingActive.rows[0]?.count ?? 0)).toBe(1);
+
+    // Restore sysAdmin1 active for subsequent tests
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/users/${sysAdmin1Id}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: topCookie },
+      payload: { isActive: true },
+    });
+  });
 });
