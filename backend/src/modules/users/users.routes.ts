@@ -1,4 +1,4 @@
-import { asc, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { branches, sessions, USER_ROLES, users } from '../../db/schema.js';
@@ -193,28 +193,6 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
       const actor = request.authUser!;
 
       if (actor.role === 'BRANCH_ADMIN') {
-        const targetRows = await app.db
-          .select({
-            id: users.id,
-            role: users.role,
-            branchId: users.branchId,
-          })
-          .from(users)
-          .where(eq(users.id, params.data.id))
-          .limit(1);
-
-        const target = targetRows[0];
-        if (!target) {
-          return reply.code(404).send({ error: 'NOT_FOUND', message: 'Foydalanuvchi topilmadi.' });
-        }
-
-        if (target.role !== 'TEACHER' || target.branchId !== actor.branchId) {
-          return reply.code(403).send({
-            error: 'FORBIDDEN',
-            message: 'Filial administratori faqat o‘z filialidagi o‘qituvchilarni tahrirlay oladi.',
-          });
-        }
-
         if (parsed.data.role !== undefined && parsed.data.role !== 'TEACHER') {
           return reply.code(403).send({
             error: 'FORBIDDEN',
@@ -231,22 +209,42 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
       }
 
       try {
-        const updated = await app.db.transaction(async (tx) => {
+        const result = await app.db.transaction(async (tx) => {
           const existingRows = await tx
             .select()
             .from(users)
             .where(eq(users.id, params.data.id))
+            .for('update')
             .limit(1);
 
           const existing = existingRows[0];
           if (!existing) {
-            return null;
+            return { status: 'NOT_FOUND' as const };
+          }
+
+          if (
+            actor.role === 'BRANCH_ADMIN' &&
+            (existing.role !== 'TEACHER' || existing.branchId !== actor.branchId)
+          ) {
+            return {
+              status: 'FORBIDDEN' as const,
+              message: 'Filial administratori faqat o‘z filialidagi o‘qituvchilarni tahrirlay oladi.',
+            };
           }
 
           const nextRole = parsed.data.role ?? existing.role;
           const nextBranchId =
             parsed.data.branchId !== undefined ? parsed.data.branchId : existing.branchId;
           const nextIsActive = parsed.data.isActive ?? existing.isActive;
+
+          const updateWhere =
+            actor.role === 'BRANCH_ADMIN'
+              ? and(
+                  eq(users.id, params.data.id),
+                  eq(users.role, 'TEACHER'),
+                  eq(users.branchId, actor.branchId!),
+                )
+              : eq(users.id, params.data.id);
 
           const [user] = await tx
             .update(users)
@@ -257,7 +255,7 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
               isActive: nextIsActive,
               updatedAt: new Date(),
             })
-            .where(eq(users.id, params.data.id))
+            .where(updateWhere)
             .returning({
               id: users.id,
               email: users.email,
@@ -269,7 +267,10 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
             });
 
           if (!user) {
-            return null;
+            return {
+              status: 'FORBIDDEN' as const,
+              message: 'Filial administratori faqat o‘z filialidagi o‘qituvchilarni tahrirlay oladi.',
+            };
           }
 
           const shouldRevokeSessions =
@@ -300,14 +301,17 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
             requestId: request.id,
           });
 
-          return user;
+          return { status: 'OK' as const, user };
         });
 
-        if (!updated) {
+        if (result.status === 'NOT_FOUND') {
           return reply.code(404).send({ error: 'NOT_FOUND', message: 'Foydalanuvchi topilmadi.' });
         }
+        if (result.status === 'FORBIDDEN') {
+          return reply.code(403).send({ error: 'FORBIDDEN', message: result.message });
+        }
 
-        return reply.send({ user: updated });
+        return reply.send({ user: result.user });
       } catch (err) {
         const code = getPgCode(err);
         if (code === '23514' || code === '23503') {

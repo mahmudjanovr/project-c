@@ -720,4 +720,91 @@ describe('EduCore Phase 1 — RBAC, TOP_MANAGER Parity, Teacher & Subject Branch
       expect(results.filter((r) => !r.ok && r.code === '23P01').length).toBe(1);
     }
   });
+
+  it('M1: eliminates BRANCH_ADMIN update TOCTOU when a teacher is concurrently promoted or moved', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const topCookie = await loginAs(topManagerEmail, topManagerPassword);
+
+    const tRes = await app.inject({
+      method: 'POST',
+      url: '/api/users',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        email: 'm1.toctou.teacher@educore.uz',
+        fullName: 'TOCTOU Teacher',
+        password: randomPassword(),
+        role: 'TEACHER',
+      },
+    });
+    expect(tRes.statusCode).toBe(201);
+    const targetId = tRes.json().user.id as string;
+
+    // Hold a FOR UPDATE lock while promoting the teacher to BRANCH_ADMIN, and send BRANCH_ADMIN PATCH concurrently
+    const client = new pg.Client({ connectionString: pgCtx.appDatabaseUrl });
+    await client.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [targetId]);
+      await client.query(`UPDATE users SET role = 'BRANCH_ADMIN' WHERE id = $1`, [targetId]);
+
+      const baPatchPromise = app.inject({
+        method: 'PATCH',
+        url: `/api/users/${targetId}`,
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: { fullName: 'Stale Branch Admin Edit' },
+      });
+
+      // Small delay so BRANCH_ADMIN tx blocks on FOR UPDATE, then commit promotion
+      await new Promise((r) => setTimeout(r, 80));
+      await client.query('COMMIT');
+
+      const baPatchRes = await baPatchPromise;
+      expect(baPatchRes.statusCode).toBe(403);
+      expect(baPatchRes.json().error).toBe('FORBIDDEN');
+
+      // Verify name was NOT overwritten
+      const checkRow = await pgCtx.appConn.pool.query<{ full_name: string; role: string }>(
+        `SELECT full_name, role FROM users WHERE id = $1`,
+        [targetId],
+      );
+      expect(checkRow.rows[0]?.role).toBe('BRANCH_ADMIN');
+      expect(checkRow.rows[0]?.full_name).toBe('TOCTOU Teacher');
+    } finally {
+      await client.end();
+    }
+
+    // Also test concurrent move to Branch B via TOP_MANAGER
+    const t2Res = await app.inject({
+      method: 'POST',
+      url: '/api/users',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        email: 'm1.move.teacher@educore.uz',
+        fullName: 'Move Teacher',
+        password: randomPassword(),
+        role: 'TEACHER',
+      },
+    });
+    expect(t2Res.statusCode).toBe(201);
+    const target2Id = t2Res.json().user.id as string;
+
+    const [topMove, baEdit] = await Promise.all([
+      app.inject({
+        method: 'PATCH',
+        url: `/api/users/${target2Id}`,
+        headers: { origin: ALLOWED_ORIGIN, cookie: topCookie },
+        payload: { branchId: branchBId },
+      }),
+      app.inject({
+        method: 'PATCH',
+        url: `/api/users/${target2Id}`,
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: { fullName: 'Edited By A' },
+      }),
+    ]);
+
+    expect(topMove.statusCode).toBe(200);
+    // Either BA ran first (200) before move or ran after move and was rejected (403)
+    expect([200, 403]).toContain(baEdit.statusCode);
+  });
 });
