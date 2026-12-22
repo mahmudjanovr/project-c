@@ -214,7 +214,7 @@ export async function registerUserRoutes(app: FastifyInstance): Promise<void> {
             .select()
             .from(users)
             .where(eq(users.id, params.data.id))
-            .for('update')
+            .for('no key update')
             .limit(1);
 
           const existing = existingRows[0];

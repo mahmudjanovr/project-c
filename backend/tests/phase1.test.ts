@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
+import { eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { createFirstSystemAdmin } from '../src/cli/create-admin.js';
 import { loadEnv } from '../src/config/env.js';
+import { users } from '../src/db/schema.js';
 import { startPgTestContext, type PgTestContext } from './helpers/pg-test-env.js';
 
 const ALLOWED_ORIGIN = 'http://localhost:5173';
@@ -1084,5 +1086,153 @@ describe('EduCore Phase 1 — RBAC, TOP_MANAGER Parity, Teacher & Subject Branch
       payload: { email: 'non.auth.student@educore.uz', password: randomPassword() },
     });
     expect(loginAttempt.statusCode).toBe(401);
+  });
+
+  it('M-NEW-1: avoids 40P01 deadlock when racing PATCH /api/users/:id against POST /api/groups/:id/teacher-assignments', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const topCookie = await loginAs(topManagerEmail, topManagerPassword);
+    const todayStartIso = `${tashkentDateOffset(0)}T00:00:00+05:00`;
+
+    // 1. Verify exact Drizzle SQL lock mode is FOR NO KEY UPDATE (compatible with FK FOR KEY SHARE)
+    const lockSql = pgCtx.appConn.db
+      .select()
+      .from(users)
+      .where(eq(users.id, teacherAId))
+      .for('no key update')
+      .limit(1)
+      .toSQL().sql;
+    expect(lockSql.toLowerCase()).toContain('for no key update');
+
+    // 2. Deterministic interleaving: holding FOR NO KEY UPDATE on users does NOT block FK FOR KEY SHARE
+    //    from POST /api/groups/:id/teacher-assignments, preventing the 40P01 lock-inversion cycle.
+    const tDetRes = await app.inject({
+      method: 'POST',
+      url: '/api/users',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        email: 'mnew1.det.teacher@educore.uz',
+        fullName: 'Deterministic Lock Teacher',
+        password: randomPassword(),
+        role: 'TEACHER',
+      },
+    });
+    expect(tDetRes.statusCode).toBe(201);
+    const detTeacherId = tDetRes.json().user.id as string;
+
+    const gDetRes = await app.inject({
+      method: 'POST',
+      url: '/api/groups',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        subjectId: subjectAId,
+        name: 'M-NEW-1 Det Group',
+        scheduleDays: 'ODD',
+        startTime: '19:00',
+        endTime: '20:00',
+      },
+    });
+    expect(gDetRes.statusCode).toBe(201);
+    const detGroupId = gDetRes.json().group.id as string;
+
+    const holder = new pg.Client({ connectionString: pgCtx.appDatabaseUrl });
+    await holder.connect();
+    try {
+      await holder.query('BEGIN');
+      // Same lock mode as PATCH /api/users/:id before its UPDATE trigger acquires advisory lock 1001
+      await holder.query(`SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE`, [detTeacherId]);
+
+      // Must complete immediately without blocking on FOR KEY SHARE or deadlocking
+      const assignWhileLocked = await app.inject({
+        method: 'POST',
+        url: `/api/groups/${detGroupId}/teacher-assignments`,
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: { teacherId: detTeacherId, effectiveFrom: todayStartIso },
+      });
+      expect(assignWhileLocked.statusCode).toBe(201);
+
+      // Now attempting to move detTeacherId to Branch B in holder sees the committed assignment and fails cleanly with 23514 (never 40P01)
+      await expect(
+        holder.query(`UPDATE users SET branch_id = $1 WHERE id = $2`, [branchBId, detTeacherId]),
+      ).rejects.toMatchObject({ code: '23514' });
+      await holder.query('ROLLBACK');
+    } finally {
+      await holder.end();
+    }
+
+    // 3. API-level concurrent race: PATCH /api/users/:id (move to Branch B) vs POST /api/groups/:id/teacher-assignments (assign in Branch A)
+    for (let i = 0; i < 5; i += 1) {
+      const tRes = await app.inject({
+        method: 'POST',
+        url: '/api/users',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          email: `mnew1.race.teacher.${i}@educore.uz`,
+          fullName: `M-NEW-1 Race Teacher ${i}`,
+          password: randomPassword(),
+          role: 'TEACHER',
+        },
+      });
+      expect(tRes.statusCode).toBe(201);
+      const raceTeacherId = tRes.json().user.id as string;
+
+      const gRes = await app.inject({
+        method: 'POST',
+        url: '/api/groups',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          subjectId: subjectAId,
+          name: `M-NEW-1 Race Group ${i}`,
+          scheduleDays: 'EVEN',
+          startTime: '19:00',
+          endTime: '20:00',
+        },
+      });
+      expect(gRes.statusCode).toBe(201);
+      const raceGroupId = gRes.json().group.id as string;
+
+      const [moveRes, assignRes] = await Promise.all([
+        app.inject({
+          method: 'PATCH',
+          url: `/api/users/${raceTeacherId}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: topCookie },
+          payload: { branchId: branchBId },
+        }),
+        app.inject({
+          method: 'POST',
+          url: `/api/groups/${raceGroupId}/teacher-assignments`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { teacherId: raceTeacherId, effectiveFrom: todayStartIso },
+        }),
+      ]);
+
+      // Never HTTP 500 (no 40P01 deadlock)
+      expect(moveRes.statusCode).not.toBe(500);
+      expect(assignRes.statusCode).not.toBe(500);
+
+      // Exactly one succeeds, the other fails cleanly with 400 or 403
+      const moveOk = moveRes.statusCode === 200;
+      const assignOk = assignRes.statusCode === 201;
+      expect(moveOk !== assignOk).toBe(true);
+
+      if (moveOk) {
+        expect([400, 403]).toContain(assignRes.statusCode);
+      } else {
+        expect(moveRes.statusCode).toBe(400);
+        expect(moveRes.json().error).toBe('ROLE_BRANCH_CONSTRAINT_VIOLATION');
+      }
+
+      // Final DB state must have zero cross-branch active assignments
+      const violationCheck = await pgCtx.appConn.pool.query(
+        `SELECT 1
+           FROM group_teacher_assignments gta
+           JOIN groups g ON g.id = gta.group_id
+           JOIN users u ON u.id = gta.teacher_id
+          WHERE gta.teacher_id = $1
+            AND (gta.effective_to IS NULL OR gta.effective_to > now())
+            AND u.branch_id IS DISTINCT FROM g.branch_id`,
+        [raceTeacherId],
+      );
+      expect(violationCheck.rowCount).toBe(0);
+    }
   });
 });
