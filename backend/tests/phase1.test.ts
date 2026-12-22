@@ -646,4 +646,78 @@ describe('EduCore Phase 1 — RBAC, TOP_MANAGER Parity, Teacher & Subject Branch
       expect(violationCheck.rowCount).toBe(0);
     }
   });
+
+  it('H2: serializes concurrent teacher assignments to the same group without 40P01 deadlocks', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const todayStartIso = `${tashkentDateOffset(0)}T00:00:00+05:00`;
+
+    const t1Res = await app.inject({
+      method: 'POST',
+      url: '/api/users',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        email: 'h2.teacher1@educore.uz',
+        fullName: 'H2 Teacher One',
+        password: randomPassword(),
+        role: 'TEACHER',
+      },
+    });
+    expect(t1Res.statusCode).toBe(201);
+    const t1Id = t1Res.json().user.id as string;
+
+    const t2Res = await app.inject({
+      method: 'POST',
+      url: '/api/users',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        email: 'h2.teacher2@educore.uz',
+        fullName: 'H2 Teacher Two',
+        password: randomPassword(),
+        role: 'TEACHER',
+      },
+    });
+    expect(t2Res.statusCode).toBe(201);
+    const t2Id = t2Res.json().user.id as string;
+
+    for (let i = 0; i < 5; i += 1) {
+      const gRes = await app.inject({
+        method: 'POST',
+        url: '/api/groups',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          subjectId: subjectAId,
+          name: `Race Group H2-${i}`,
+          scheduleDays: 'EVEN',
+          startTime: '17:00',
+          endTime: '18:00',
+        },
+      });
+      expect(gRes.statusCode).toBe(201);
+      const raceGroupId = gRes.json().group.id as string;
+
+      const runInsert = async (teacherId: string) => {
+        const client = new pg.Client({ connectionString: pgCtx.appDatabaseUrl });
+        await client.connect();
+        try {
+          await client.query('BEGIN');
+          await client.query(
+            `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+             VALUES ($1, $2, $3)`,
+            [raceGroupId, teacherId, todayStartIso],
+          );
+          await client.query('COMMIT');
+          return { ok: true as const };
+        } catch (err) {
+          await client.query('ROLLBACK');
+          return { ok: false as const, code: (err as { code?: string }).code };
+        } finally {
+          await client.end();
+        }
+      };
+
+      const results = await Promise.all([runInsert(t1Id), runInsert(t2Id)]);
+      expect(results.filter((r) => r.ok).length).toBe(1);
+      expect(results.filter((r) => !r.ok && r.code === '23P01').length).toBe(1);
+    }
+  });
 });
