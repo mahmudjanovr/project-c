@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
+import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { createFirstSystemAdmin } from '../src/cli/create-admin.js';
@@ -561,5 +562,88 @@ describe('EduCore Phase 1 — RBAC, TOP_MANAGER Parity, Teacher & Subject Branch
       headers: { cookie: teacherACookie },
     });
     expect(futureLessonsRes.statusCode).toBe(403);
+  });
+
+  it('H1: serializes concurrent teacher branch transfer and group assignment in PostgreSQL', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const todayStartIso = `${tashkentDateOffset(0)}T00:00:00+05:00`;
+
+    // Run 5 iterations with fresh teacher + fresh group in Branch A to exercise both race orderings
+    for (let i = 0; i < 5; i += 1) {
+      const tRes = await app.inject({
+        method: 'POST',
+        url: '/api/users',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          email: `race.teacher.${i}@educore.uz`,
+          fullName: `Race Teacher ${i}`,
+          password: randomPassword(),
+          role: 'TEACHER',
+        },
+      });
+      expect(tRes.statusCode).toBe(201);
+      const raceTeacherId = tRes.json().user.id as string;
+
+      const gRes = await app.inject({
+        method: 'POST',
+        url: '/api/groups',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          subjectId: subjectAId,
+          name: `Race Group H1-${i}`,
+          scheduleDays: 'ODD',
+          startTime: '16:00',
+          endTime: '17:00',
+        },
+      });
+      expect(gRes.statusCode).toBe(201);
+      const raceGroupId = gRes.json().group.id as string;
+
+      const runTx = async (sql: string, params: unknown[]) => {
+        const client = new pg.Client({ connectionString: pgCtx.appDatabaseUrl });
+        await client.connect();
+        try {
+          await client.query('BEGIN');
+          await client.query(sql, params);
+          await client.query('COMMIT');
+          return { ok: true as const };
+        } catch (err) {
+          await client.query('ROLLBACK');
+          return { ok: false as const, code: (err as { code?: string }).code };
+        } finally {
+          await client.end();
+        }
+      };
+
+      const [moveResult, assignResult] = await Promise.all([
+        runTx(`UPDATE users SET branch_id = $1 WHERE id = $2`, [branchBId, raceTeacherId]),
+        runTx(
+          `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+           VALUES ($1, $2, $3)`,
+          [raceGroupId, raceTeacherId, todayStartIso],
+        ),
+      ]);
+
+      // Exactly one must succeed, the other must fail with 23514 (never both succeeding, never 40P01 deadlock)
+      expect([moveResult.ok, assignResult.ok].filter(Boolean).length).toBe(1);
+      const failed = moveResult.ok ? assignResult : moveResult;
+      expect(failed.ok).toBe(false);
+      if (!failed.ok) {
+        expect(failed.code).toBe('23514');
+      }
+
+      // Verify zero cross-branch state exists in PostgreSQL
+      const violationCheck = await pgCtx.appConn.pool.query(
+        `SELECT 1
+           FROM group_teacher_assignments gta
+           JOIN groups g ON g.id = gta.group_id
+           JOIN users u ON u.id = gta.teacher_id
+          WHERE gta.teacher_id = $1
+            AND (gta.effective_to IS NULL OR gta.effective_to > now())
+            AND u.branch_id IS DISTINCT FROM g.branch_id`,
+        [raceTeacherId],
+      );
+      expect(violationCheck.rowCount).toBe(0);
+    }
   });
 });
