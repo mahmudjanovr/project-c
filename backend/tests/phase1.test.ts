@@ -906,4 +906,183 @@ describe('EduCore Phase 1 — RBAC, TOP_MANAGER Parity, Teacher & Subject Branch
       payload: { isActive: true },
     });
   });
+
+  it('keeps TEACHER visibility active when effective_to is scheduled in the future', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const teacherACookie = await loginAs(teacherAEmail, teacherAPassword);
+    const todayStartIso = `${tashkentDateOffset(0)}T00:00:00+05:00`;
+    const futureCloseIso = `${tashkentDateOffset(10)}T23:59:00+05:00`;
+
+    // Create a group, assign Teacher A today, then schedule closing effective_to in +10 days
+    const gRes = await app.inject({
+      method: 'POST',
+      url: '/api/groups',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        subjectId: subjectAId,
+        name: 'Fizika Closing Future',
+        scheduleDays: 'ODD',
+        startTime: '18:00',
+        endTime: '19:00',
+      },
+    });
+    expect(gRes.statusCode).toBe(201);
+    const closingGroupId = gRes.json().group.id as string;
+
+    const assignRes = await app.inject({
+      method: 'POST',
+      url: `/api/groups/${closingGroupId}/teacher-assignments`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { teacherId: teacherAId, effectiveFrom: todayStartIso },
+    });
+    expect(assignRes.statusCode).toBe(201);
+    const assignmentId = assignRes.json().assignment.id as string;
+
+    const closeAssignRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/groups/${closingGroupId}/teacher-assignments/${assignmentId}/close`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { effectiveTo: futureCloseIso },
+    });
+    expect(closeAssignRes.statusCode).toBe(200);
+
+    // Enroll a student with a future effective_to as well
+    const sRes = await app.inject({
+      method: 'POST',
+      url: '/api/students',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { fullName: 'Future Closing Student' },
+    });
+    expect(sRes.statusCode).toBe(201);
+    const closingStudentId = sRes.json().student.id as string;
+
+    const memRes = await app.inject({
+      method: 'POST',
+      url: `/api/groups/${closingGroupId}/memberships`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { studentId: closingStudentId, effectiveFrom: todayStartIso },
+    });
+    expect(memRes.statusCode).toBe(201);
+    const membershipId = memRes.json().membership.id as string;
+
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/groups/${closingGroupId}/memberships/${membershipId}/close`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { effectiveTo: futureCloseIso },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    // Teacher A must STILL see the group, student, and lessons today
+    const groupsRes = await app.inject({
+      method: 'GET',
+      url: '/api/groups',
+      headers: { cookie: teacherACookie },
+    });
+    expect(groupsRes.statusCode).toBe(200);
+    expect(groupsRes.json().items.map((g: { id: string }) => g.id)).toContain(closingGroupId);
+
+    const studentsRes = await app.inject({
+      method: 'GET',
+      url: '/api/students',
+      headers: { cookie: teacherACookie },
+    });
+    expect(studentsRes.statusCode).toBe(200);
+    expect(studentsRes.json().items.map((s: { id: string }) => s.id)).toContain(closingStudentId);
+
+    const lessonsRes = await app.inject({
+      method: 'GET',
+      url: `/api/groups/${closingGroupId}/lessons`,
+      headers: { cookie: teacherACookie },
+    });
+    expect(lessonsRes.statusCode).toBe(200);
+  });
+
+  it('verifies TOP_MANAGER PATCH user deactivation (with session revocation) and global audit-log parity', async () => {
+    const topCookie = await loginAs(topManagerEmail, topManagerPassword);
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+
+    const tempEmail = 'temp.parity.teacher@educore.uz';
+    const tempPassword = randomPassword();
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/users',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        email: tempEmail,
+        fullName: 'Temp Parity Teacher',
+        password: tempPassword,
+        role: 'TEACHER',
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const tempUserId = createRes.json().user.id as string;
+
+    const tempCookie = await loginAs(tempEmail, tempPassword);
+
+    // TOP_MANAGER deactivates user and revokes their active session immediately
+    const deactRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/users/${tempUserId}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: topCookie },
+      payload: { isActive: false },
+    });
+    expect(deactRes.statusCode).toBe(200);
+
+    const meAfter = await app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: tempCookie },
+    });
+    expect(meAfter.statusCode).toBe(401);
+
+    // TOP_MANAGER reads global audit logs across both Branch A and Branch B
+    const auditRes = await app.inject({
+      method: 'GET',
+      url: '/api/audit-logs?limit=200',
+      headers: { cookie: topCookie },
+    });
+    expect(auditRes.statusCode).toBe(200);
+    const branchIdsInAudit = new Set(
+      auditRes.json().items.map((row: { actorBranchId: string | null }) => row.actorBranchId),
+    );
+    expect(branchIdsInAudit.has(branchAId)).toBe(true);
+    expect(branchIdsInAudit.has(branchBId)).toBe(true);
+  });
+
+  it('ensures student registration creates no user account and students cannot authenticate', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+
+    const usersBefore = Number(
+      (await pgCtx.appConn.pool.query<{ count: string }>('SELECT count(*)::text AS count FROM users'))
+        .rows[0]?.count ?? 0,
+    );
+
+    const sRes = await app.inject({
+      method: 'POST',
+      url: '/api/students',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { fullName: 'Non Auth Student', phone: '+998901234567' },
+    });
+    expect(sRes.statusCode).toBe(201);
+    expect(sRes.json().student).not.toHaveProperty('passwordHash');
+    expect(sRes.json().student).not.toHaveProperty('role');
+
+    const usersAfter = Number(
+      (await pgCtx.appConn.pool.query<{ count: string }>('SELECT count(*)::text AS count FROM users'))
+        .rows[0]?.count ?? 0,
+    );
+    expect(usersAfter).toBe(usersBefore);
+
+    const loginAttempt = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: { origin: ALLOWED_ORIGIN },
+      payload: { email: 'non.auth.student@educore.uz', password: randomPassword() },
+    });
+    expect(loginAttempt.statusCode).toBe(401);
+  });
 });

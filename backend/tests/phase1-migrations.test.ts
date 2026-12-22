@@ -216,4 +216,48 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
       expect(fkCheck.rowCount).toBe(1);
     });
   });
+
+  it('preserves historical MANAGER audit_logs rows intact when migration 0003 removes MANAGER from user_role', async () => {
+    await withTempPgAtMigration('0002_slice2_academics.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      await adminPool.query(
+        `INSERT INTO audit_logs (actor_role, action, entity_type, entity_id, metadata)
+         VALUES ('MANAGER', 'LEGACY_ACTION', 'system', 'legacy-1', '{"legacy":true}'::jsonb)`,
+      );
+
+      const applied = await applyMigrations(adminDatabaseUrl);
+      expect(applied).toContain('0003_phase1_rbac_and_teacher_branch.sql');
+
+      const auditRes = await adminPool.query<{ actor_role: string; action: string }>(
+        `SELECT actor_role, action FROM audit_logs WHERE entity_id = 'legacy-1'`,
+      );
+      expect(auditRes.rows).toEqual([{ actor_role: 'MANAGER', action: 'LEGACY_ACTION' }]);
+    });
+  });
+
+  it('aborts migration 0003 if obsolete MANAGER user or branchless TEACHER exists, and aborts 0004 on ambiguous unreferenced subject', async () => {
+    // 1. 0003 rejects existing MANAGER user
+    await withTempPgAtMigration('0002_slice2_academics.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      await adminPool.query(
+        `INSERT INTO users (email, full_name, password_hash, role, branch_id)
+         VALUES ('old.mgr@educore.uz', 'Old Manager', 'dummyhash', 'MANAGER', NULL)`,
+      );
+      await expect(applyMigrations(adminDatabaseUrl)).rejects.toThrow(/obsolete role MANAGER/i);
+    });
+
+    // 2. 0003 rejects existing branchless TEACHER
+    await withTempPgAtMigration('0002_slice2_academics.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      await adminPool.query(
+        `INSERT INTO users (email, full_name, password_hash, role, branch_id)
+         VALUES ('old.teacher@educore.uz', 'Branchless Teacher', 'dummyhash', 'TEACHER', NULL)`,
+      );
+      await expect(applyMigrations(adminDatabaseUrl)).rejects.toThrow(/branch_id IS NULL/i);
+    });
+
+    // 3. 0004 rejects unreferenced subject when multiple branches exist
+    await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      await adminPool.query(`INSERT INTO branches (name) VALUES ('Branch One'), ('Branch Two')`);
+      await adminPool.query(`INSERT INTO subjects (name) VALUES ('Orphan Subject')`);
+      await expect(applyMigrations(adminDatabaseUrl)).rejects.toThrow(/has no groups/i);
+    });
+  });
 });
