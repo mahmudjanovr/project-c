@@ -1,0 +1,565 @@
+import crypto from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { buildApp } from '../src/app.js';
+import { createFirstSystemAdmin } from '../src/cli/create-admin.js';
+import { loadEnv } from '../src/config/env.js';
+import { startPgTestContext, type PgTestContext } from './helpers/pg-test-env.js';
+
+const ALLOWED_ORIGIN = 'http://localhost:5173';
+
+function extractCookie(setCookieHeader: string | string[] | undefined): string {
+  const first = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
+  if (!first) throw new Error('Missing Set-Cookie header');
+  return first.split(';')[0] ?? '';
+}
+
+function randomPassword(): string {
+  return `P@${crypto.randomBytes(12).toString('hex')}`;
+}
+
+function tashkentDateOffset(daysOffset: number): string {
+  const now = new Date();
+  const tashkentMs = now.getTime() + 5 * 60 * 60 * 1000 + daysOffset * 24 * 60 * 60 * 1000;
+  return new Date(tashkentMs).toISOString().slice(0, 10);
+}
+
+describe('EduCore Phase 1 — RBAC, TOP_MANAGER Parity, Teacher & Subject Branch Ownership (Real PostgreSQL 16)', () => {
+  let pgCtx: PgTestContext;
+  let app: FastifyInstance;
+
+  const sysAdminEmail = 'sysadmin.p1@educore.uz';
+  const sysAdminPassword = randomPassword();
+  const topManagerEmail = 'top.manager.p1@educore.uz';
+  const topManagerPassword = randomPassword();
+  const branchAdminAEmail = 'ba.a.p1@educore.uz';
+  const branchAdminAPassword = randomPassword();
+  const branchAdminBEmail = 'ba.b.p1@educore.uz';
+  const branchAdminBPassword = randomPassword();
+  const teacherAEmail = 'teacher.a.p1@educore.uz';
+  const teacherAPassword = randomPassword();
+  const teacherBEmail = 'teacher.b.p1@educore.uz';
+  const teacherBPassword = randomPassword();
+
+  let branchAId = '';
+  let branchBId = '';
+  let branchAdminAId = '';
+  let teacherAId = '';
+  let teacherBId = '';
+  let subjectAId = '';
+  let subjectBId = '';
+  let groupAId = '';
+  let studentAId = '';
+  let studentBId = '';
+
+  beforeAll(async () => {
+    pgCtx = await startPgTestContext();
+    const env = loadEnv({
+      NODE_ENV: 'test',
+      DATABASE_URL: pgCtx.appDatabaseUrl,
+      ADMIN_DATABASE_URL: pgCtx.adminDatabaseUrl,
+      ALLOWED_ORIGINS: ALLOWED_ORIGIN,
+      COOKIE_SECURE: 'false',
+      LOGIN_RATE_LIMIT_IP_MAX: '200',
+      LOGIN_RATE_LIMIT_EMAIL_MAX: '100',
+      LOGIN_RATE_LIMIT_WINDOW_MS: '60000',
+    });
+
+    app = await buildApp({ db: pgCtx.appConn.db, env, logger: false });
+
+    await createFirstSystemAdmin(pgCtx.appConn.db, {
+      email: sysAdminEmail,
+      fullName: 'Phase 1 System Admin',
+      password: sysAdminPassword,
+    });
+
+    const sysCookie = await loginAs(sysAdminEmail, sysAdminPassword);
+
+    const bA = await app.inject({
+      method: 'POST',
+      url: '/api/branches',
+      headers: { origin: ALLOWED_ORIGIN, cookie: sysCookie },
+      payload: { name: 'Chilonzor P1' },
+    });
+    expect(bA.statusCode).toBe(201);
+    branchAId = bA.json().branch.id;
+
+    const bB = await app.inject({
+      method: 'POST',
+      url: '/api/branches',
+      headers: { origin: ALLOWED_ORIGIN, cookie: sysCookie },
+      payload: { name: 'Yunusobod P1' },
+    });
+    expect(bB.statusCode).toBe(201);
+    branchBId = bB.json().branch.id;
+
+    const createUser = async (cookie: string, payload: Record<string, unknown>) => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/users',
+        headers: { origin: ALLOWED_ORIGIN, cookie },
+        payload,
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().user.id as string;
+    };
+
+    await createUser(sysCookie, {
+      email: topManagerEmail,
+      fullName: 'Phase 1 Top Manager',
+      password: topManagerPassword,
+      role: 'TOP_MANAGER',
+    });
+
+    const topCookie = await loginAs(topManagerEmail, topManagerPassword);
+
+    // TOP_MANAGER creates BRANCH_ADMIN accounts with full parity to SYSTEM_ADMIN
+    branchAdminAId = await createUser(topCookie, {
+      email: branchAdminAEmail,
+      fullName: 'Branch Admin A',
+      password: branchAdminAPassword,
+      role: 'BRANCH_ADMIN',
+      branchId: branchAId,
+    });
+
+    await createUser(topCookie, {
+      email: branchAdminBEmail,
+      fullName: 'Branch Admin B',
+      password: branchAdminBPassword,
+      role: 'BRANCH_ADMIN',
+      branchId: branchBId,
+    });
+
+    teacherBId = await createUser(topCookie, {
+      email: teacherBEmail,
+      fullName: 'Teacher Branch B',
+      password: teacherBPassword,
+      role: 'TEACHER',
+      branchId: branchBId,
+    });
+  });
+
+  afterAll(async () => {
+    await app?.close();
+    await pgCtx?.cleanup();
+  });
+
+  async function loginAs(email: string, password: string): Promise<string> {
+    app.loginRateLimiter.clear();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: { origin: ALLOWED_ORIGIN },
+      payload: { email, password },
+    });
+    expect(res.statusCode).toBe(200);
+    return extractCookie(res.headers['set-cookie']);
+  }
+
+  it('enforces exactly 4 roles in PostgreSQL enum (no MANAGER, no STUDENT)', async () => {
+    const enumRes = await pgCtx.appConn.pool.query<{ enumlabel: string }>(
+      `SELECT e.enumlabel
+         FROM pg_enum e
+         JOIN pg_type t ON t.oid = e.enumtypid
+        WHERE t.typname = 'user_role'
+        ORDER BY e.enumsortorder`,
+    );
+    expect(enumRes.rows.map((r) => r.enumlabel)).toEqual([
+      'SYSTEM_ADMIN',
+      'TOP_MANAGER',
+      'BRANCH_ADMIN',
+      'TEACHER',
+    ]);
+
+    await expect(
+      pgCtx.adminPool.query(
+        `INSERT INTO users (email, full_name, password_hash, role, branch_id)
+         VALUES ('bad.mgr@educore.uz', 'Bad Manager', 'dummyhash', 'MANAGER', NULL)`,
+      ),
+    ).rejects.toMatchObject({ code: '22P02' });
+
+    await expect(
+      pgCtx.adminPool.query(
+        `INSERT INTO users (email, full_name, password_hash, role, branch_id)
+         VALUES ('bad.student@educore.uz', 'Bad Student', 'dummyhash', 'STUDENT', $1)`,
+        [branchAId],
+      ),
+    ).rejects.toMatchObject({ code: '22P02' });
+  });
+
+  it('allows BRANCH_ADMIN to manage own-branch teachers only and denies privilege escalation', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+
+    // BRANCH_ADMIN creates a TEACHER in own branch (omitting branchId derives actor.branchId)
+    const createTeacherRes = await app.inject({
+      method: 'POST',
+      url: '/api/users',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        email: teacherAEmail,
+        fullName: 'Teacher Branch A',
+        password: teacherAPassword,
+        role: 'TEACHER',
+      },
+    });
+    expect(createTeacherRes.statusCode).toBe(201);
+    expect(createTeacherRes.json().user.branchId).toBe(branchAId);
+    teacherAId = createTeacherRes.json().user.id;
+
+    // BRANCH_ADMIN can update own-branch TEACHER name
+    const updateOwnTeacher = await app.inject({
+      method: 'PATCH',
+      url: `/api/users/${teacherAId}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { fullName: 'Teacher Branch A Updated' },
+    });
+    expect(updateOwnTeacher.statusCode).toBe(200);
+    expect(updateOwnTeacher.json().user.fullName).toBe('Teacher Branch A Updated');
+
+    // BRANCH_ADMIN cannot create TEACHER in another branch
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/users',
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: {
+            email: 'cross.teacher@educore.uz',
+            fullName: 'Cross Teacher',
+            password: randomPassword(),
+            role: 'TEACHER',
+            branchId: branchBId,
+          },
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    // BRANCH_ADMIN cannot create SYSTEM_ADMIN, TOP_MANAGER, or BRANCH_ADMIN
+    for (const role of ['SYSTEM_ADMIN', 'TOP_MANAGER', 'BRANCH_ADMIN']) {
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url: '/api/users',
+            headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+            payload: {
+              email: `esc.${role.toLowerCase()}@educore.uz`,
+              fullName: 'Escalation',
+              password: randomPassword(),
+              role,
+              branchId: role === 'BRANCH_ADMIN' ? branchAId : null,
+            },
+          })
+        ).statusCode,
+      ).toBe(403);
+    }
+
+    // BRANCH_ADMIN cannot update another branch's teacher
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/users/${teacherBId}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { fullName: 'Tampered' },
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    // BRANCH_ADMIN cannot escalate own-branch teacher role or move them to another branch
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/users/${teacherAId}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { role: 'BRANCH_ADMIN' },
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/users/${teacherAId}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { branchId: branchBId },
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    // BRANCH_ADMIN cannot edit non-TEACHER users even in own branch
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/users/${branchAdminAId}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { fullName: 'Self Edit' },
+        })
+      ).statusCode,
+    ).toBe(403);
+  });
+
+  it('enforces branch-specific subjects ownership and prevents cross-branch subject usage in groups', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const baBCookie = await loginAs(branchAdminBEmail, branchAdminBPassword);
+    const teacherACookie = await loginAs(teacherAEmail, teacherAPassword);
+
+    // BRANCH_ADMIN A creates subject without passing branchId (derived from session)
+    const subARes = await app.inject({
+      method: 'POST',
+      url: '/api/subjects',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { name: 'Fizika' },
+    });
+    expect(subARes.statusCode).toBe(201);
+    expect(subARes.json().subject.branchId).toBe(branchAId);
+    subjectAId = subARes.json().subject.id;
+
+    // Duplicate subject name in same branch -> 409
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/subjects',
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { name: 'Fizika' },
+        })
+      ).statusCode,
+    ).toBe(409);
+
+    // Same subject name in Branch B -> 201
+    const subBRes = await app.inject({
+      method: 'POST',
+      url: '/api/subjects',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baBCookie },
+      payload: { name: 'Fizika' },
+    });
+    expect(subBRes.statusCode).toBe(201);
+    subjectBId = subBRes.json().subject.id;
+
+    // BRANCH_ADMIN A and TEACHER A see only Branch A subjects
+    for (const cookie of [baACookie, teacherACookie]) {
+      const listRes = await app.inject({
+        method: 'GET',
+        url: '/api/subjects',
+        headers: { cookie },
+      });
+      expect(listRes.statusCode).toBe(200);
+      const branchIds = listRes.json().items.map((s: { branchId: string }) => s.branchId);
+      expect(branchIds).toEqual([branchAId]);
+
+      // Querying another branch's subjects -> 403
+      expect(
+        (
+          await app.inject({
+            method: 'GET',
+            url: `/api/subjects?branchId=${branchBId}`,
+            headers: { cookie },
+          })
+        ).statusCode,
+      ).toBe(403);
+    }
+
+    // BRANCH_ADMIN A cannot update Branch B subject
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/subjects/${subjectBId}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { name: 'Tampered' },
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    // Group in Branch A referencing Branch B subject -> 403 via API and 23503 via direct SQL
+    const crossSubGroup = await app.inject({
+      method: 'POST',
+      url: '/api/groups',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        branchId: branchAId,
+        subjectId: subjectBId,
+        name: 'Cross Subject Group',
+        scheduleDays: 'ODD',
+        startTime: '09:00',
+        endTime: '10:30',
+      },
+    });
+    expect(crossSubGroup.statusCode).toBe(403);
+    expect(crossSubGroup.json().error).toBe('CROSS_BRANCH_SUBJECT');
+
+    await expect(
+      pgCtx.appConn.pool.query(
+        `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+         VALUES ($1, $2, 'SQL Cross Subject', 'ODD', '09:00', '10:30')`,
+        [branchAId, subjectBId],
+      ),
+    ).rejects.toMatchObject({ code: '23503' });
+
+    // subjects.branch_id is immutable and DELETE is blocked
+    await expect(
+      pgCtx.appConn.pool.query(`UPDATE subjects SET branch_id = $1 WHERE id = $2`, [
+        branchBId,
+        subjectAId,
+      ]),
+    ).rejects.toMatchObject({ code: '55000' });
+
+    await expect(
+      pgCtx.adminPool.query(`DELETE FROM subjects WHERE id = $1`, [subjectAId]),
+    ).rejects.toMatchObject({ code: '55000' });
+  });
+
+  it('prevents cross-branch teacher & student assignments (API + SQL) and guards teacher branch transfers', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const baBCookie = await loginAs(branchAdminBEmail, branchAdminBPassword);
+    const topCookie = await loginAs(topManagerEmail, topManagerPassword);
+
+    // Create Group A in Branch A
+    const gRes = await app.inject({
+      method: 'POST',
+      url: '/api/groups',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        subjectId: subjectAId,
+        name: 'Fizika A-1',
+        scheduleDays: 'ODD',
+        startTime: '09:00',
+        endTime: '10:30',
+      },
+    });
+    expect(gRes.statusCode).toBe(201);
+    groupAId = gRes.json().group.id;
+
+    const todayStartIso = `${tashkentDateOffset(0)}T00:00:00+05:00`;
+
+    // Assigning Branch B teacher to Branch A group -> 403 via API
+    const crossTeacherApi = await app.inject({
+      method: 'POST',
+      url: `/api/groups/${groupAId}/teacher-assignments`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { teacherId: teacherBId, effectiveFrom: todayStartIso },
+    });
+    expect(crossTeacherApi.statusCode).toBe(403);
+    expect(crossTeacherApi.json().error).toBe('CROSS_BRANCH_TEACHER_ASSIGNMENT');
+
+    // Assigning Branch B teacher to Branch A group -> 23514 via direct SQL as educore_app
+    await expect(
+      pgCtx.appConn.pool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+         VALUES ($1, $2, $3)`,
+        [groupAId, teacherBId, todayStartIso],
+      ),
+    ).rejects.toMatchObject({ code: '23514' });
+
+    // Valid same-branch teacher assignment succeeds
+    const validAssign = await app.inject({
+      method: 'POST',
+      url: `/api/groups/${groupAId}/teacher-assignments`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { teacherId: teacherAId, effectiveFrom: todayStartIso },
+    });
+    expect(validAssign.statusCode).toBe(201);
+
+    // TOP_MANAGER cannot move Teacher A to Branch B while active assignment exists in Branch A
+    const moveTeacherRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/users/${teacherAId}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: topCookie },
+      payload: { branchId: branchBId },
+    });
+    expect(moveTeacherRes.statusCode).toBe(400);
+    expect(moveTeacherRes.json().error).toBe('ROLE_BRANCH_CONSTRAINT_VIOLATION');
+
+    // Create Student A (Branch A) and Student B (Branch B)
+    const sARes = await app.inject({
+      method: 'POST',
+      url: '/api/students',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { fullName: 'Oquvchi Branch A' },
+    });
+    expect(sARes.statusCode).toBe(201);
+    expect(sARes.json().student.branchId).toBe(branchAId);
+    studentAId = sARes.json().student.id;
+
+    const sBRes = await app.inject({
+      method: 'POST',
+      url: '/api/students',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baBCookie },
+      payload: { fullName: 'Oquvchi Branch B' },
+    });
+    expect(sBRes.statusCode).toBe(201);
+    studentBId = sBRes.json().student.id;
+
+    // Cross-branch student enrollment -> 403 via API
+    const crossStudentApi = await app.inject({
+      method: 'POST',
+      url: `/api/groups/${groupAId}/memberships`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { studentId: studentBId, effectiveFrom: todayStartIso },
+    });
+    expect(crossStudentApi.statusCode).toBe(403);
+    expect(crossStudentApi.json().error).toBe('CROSS_BRANCH_STUDENT_ENROLLMENT');
+
+    // Valid same-branch enrollment succeeds
+    const validEnroll = await app.inject({
+      method: 'POST',
+      url: `/api/groups/${groupAId}/memberships`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { studentId: studentAId, effectiveFrom: todayStartIso },
+    });
+    expect(validEnroll.statusCode).toBe(201);
+  });
+
+  it('respects temporal effective_from / effective_to bounds for TEACHER access', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const teacherACookie = await loginAs(teacherAEmail, teacherAPassword);
+
+    // Create a second group in Branch A with a FUTURE teacher assignment (starts in +5 days)
+    const futureGroupRes = await app.inject({
+      method: 'POST',
+      url: '/api/groups',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        subjectId: subjectAId,
+        name: 'Fizika Future',
+        scheduleDays: 'EVEN',
+        startTime: '14:00',
+        endTime: '15:30',
+      },
+    });
+    expect(futureGroupRes.statusCode).toBe(201);
+    const futureGroupId = futureGroupRes.json().group.id as string;
+
+    const futureFromIso = `${tashkentDateOffset(5)}T00:00:00+05:00`;
+    const assignFuture = await app.inject({
+      method: 'POST',
+      url: `/api/groups/${futureGroupId}/teacher-assignments`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { teacherId: teacherAId, effectiveFrom: futureFromIso },
+    });
+    expect(assignFuture.statusCode).toBe(201);
+
+    // Teacher A must NOT see futureGroupId today (effective_from is in the future)
+    const groupsRes = await app.inject({
+      method: 'GET',
+      url: '/api/groups',
+      headers: { cookie: teacherACookie },
+    });
+    expect(groupsRes.statusCode).toBe(200);
+    const visibleGroupIds = groupsRes.json().items.map((g: { id: string }) => g.id);
+    expect(visibleGroupIds).toContain(groupAId);
+    expect(visibleGroupIds).not.toContain(futureGroupId);
+
+    // Teacher A must NOT access lessons of futureGroupId today
+    const futureLessonsRes = await app.inject({
+      method: 'GET',
+      url: `/api/groups/${futureGroupId}/lessons`,
+      headers: { cookie: teacherACookie },
+    });
+    expect(futureLessonsRes.statusCode).toBe(403);
+  });
+});
