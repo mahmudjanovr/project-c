@@ -8,6 +8,7 @@ import {
   lessons,
   SCHEDULE_DAYS,
   students,
+  subjects,
   users,
 } from '../../db/schema.js';
 import { writeAuditLog } from '../audit/audit.service.js';
@@ -150,6 +151,23 @@ export async function registerGroupRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(400).send({
           error: 'VALIDATION_ERROR',
           message: 'Filial tanlanishi shart.',
+        });
+      }
+
+      const subjectRows = await app.db
+        .select({ id: subjects.id, branchId: subjects.branchId })
+        .from(subjects)
+        .where(eq(subjects.id, parsed.data.subjectId))
+        .limit(1);
+
+      const subject = subjectRows[0];
+      if (!subject) {
+        return reply.code(404).send({ error: 'SUBJECT_NOT_FOUND', message: 'Fan topilmadi.' });
+      }
+      if (subject.branchId !== targetBranchId) {
+        return reply.code(403).send({
+          error: 'CROSS_BRANCH_SUBJECT',
+          message: 'Guruh faqat o‘z filialiga tegishli fanga biriktirilishi mumkin.',
         });
       }
 

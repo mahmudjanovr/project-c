@@ -154,12 +154,12 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
     const branchACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
     const teacher1Cookie = await loginAs(teacher1Email, teacher1Password);
 
-    // Subjects: TOP_MANAGER allowed; TEACHER denied
+    // Subjects are branch-specific: BRANCH_ADMIN manages own branch only; TEACHER denied
     const mathRes = await app.inject({
       method: 'POST',
       url: '/api/subjects',
-      headers: { origin: ALLOWED_ORIGIN, cookie: topManagerCookie },
-      payload: { name: 'Matematika' },
+      headers: { origin: ALLOWED_ORIGIN, cookie: branchACookie },
+      payload: { branchId: branchAId, name: 'Matematika' },
     });
     expect(mathRes.statusCode).toBe(201);
     mathSubjectId = mathRes.json().subject.id;
@@ -168,18 +168,29 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
       method: 'POST',
       url: '/api/subjects',
       headers: { origin: ALLOWED_ORIGIN, cookie: topManagerCookie },
-      payload: { name: 'Ingliz tili' },
+      payload: { branchId: branchAId, name: 'Ingliz tili' },
     });
     expect(engRes.statusCode).toBe(201);
     englishSubjectId = engRes.json().subject.id;
 
+    // Same subject name is allowed in a different branch
+    const branchBMathRes = await app.inject({
+      method: 'POST',
+      url: '/api/subjects',
+      headers: { origin: ALLOWED_ORIGIN, cookie: topManagerCookie },
+      payload: { branchId: branchBId, name: 'Matematika' },
+    });
+    expect(branchBMathRes.statusCode).toBe(201);
+    const branchBMathSubjectId = branchBMathRes.json().subject.id as string;
+
+    // BRANCH_ADMIN cannot create subjects in another branch
     expect(
       (
         await app.inject({
           method: 'POST',
           url: '/api/subjects',
           headers: { origin: ALLOWED_ORIGIN, cookie: branchACookie },
-          payload: { name: 'Fizika' },
+          payload: { branchId: branchBId, name: 'Fizika' },
         })
       ).statusCode,
     ).toBe(403);
@@ -190,7 +201,7 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
           method: 'POST',
           url: '/api/subjects',
           headers: { origin: ALLOWED_ORIGIN, cookie: teacher1Cookie },
-          payload: { name: 'Kimyo' },
+          payload: { branchId: branchAId, name: 'Kimyo' },
         })
       ).statusCode,
     ).toBe(403);
@@ -268,7 +279,7 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
       headers: { origin: ALLOWED_ORIGIN, cookie: topManagerCookie },
       payload: {
         branchId: branchBId,
-        subjectId: mathSubjectId,
+        subjectId: branchBMathSubjectId,
         name: 'Yunusobod Math-1',
         scheduleDays: 'EVEN',
         startTime: '14:00',
