@@ -708,6 +708,241 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
     });
   });
 
+  it('C1.3 regression: migration 0004 preserves existing scheduled lessons during subject branch split and keeps overlap protections active', async () => {
+    await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      // Seed 2 branches deterministically ordered by UUID so nonPrimaryBranchId is split by 0004
+      const insertedBranches = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name)
+           VALUES ('Chilonzor Lessons'), ('Yunusobod Lessons')
+           RETURNING id`,
+        )
+      ).rows;
+      const sortedBranches = (
+        await adminPool.query<{ id: string }>(
+          `SELECT id FROM branches WHERE id = ANY($1::uuid[]) ORDER BY id ASC`,
+          [insertedBranches.map((r) => r.id)],
+        )
+      ).rows;
+      const primaryBranchId = sortedBranches[0]!.id;
+      const nonPrimaryBranchId = sortedBranches[1]!.id;
+
+      // One legacy global subject shared across both branches
+      const legacySubjectId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (name) VALUES ('Ingliz tili') RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      // Groups in both branches
+      const gPrimaryId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'English Primary-1', 'ODD', '09:00', '10:30') RETURNING id`,
+          [primaryBranchId, legacySubjectId],
+        )
+      ).rows[0]!.id;
+
+      const gNonPrimaryId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'English Split-1', 'ODD', '09:00', '10:30') RETURNING id`,
+          [nonPrimaryBranchId, legacySubjectId],
+        )
+      ).rows[0]!.id;
+
+      // Students and valid memberships in both branches (all production triggers active)
+      const studentPrimaryId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO students (branch_id, full_name) VALUES ($1, 'Kamola Primary') RETURNING id`,
+          [primaryBranchId],
+        )
+      ).rows[0]!.id;
+
+      const studentNonPrimaryId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO students (branch_id, full_name) VALUES ($1, 'Bekzod Split') RETURNING id`,
+          [nonPrimaryBranchId],
+        )
+      ).rows[0]!.id;
+
+      await adminPool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, now())`,
+        [primaryBranchId, studentPrimaryId, gPrimaryId, legacySubjectId],
+      );
+
+      await adminPool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, now())`,
+        [nonPrimaryBranchId, studentNonPrimaryId, gNonPrimaryId, legacySubjectId],
+      );
+
+      // Pre-existing scheduled lessons referencing both groups (Asia/Tashkent dates & timestamps)
+      const insertLesson = async (groupId: string, dayOffset: number, startTime: string, endTime: string) => {
+        await adminPool.query(
+          `WITH d AS (
+             SELECT ((now() AT TIME ZONE 'Asia/Tashkent')::date + $2::int) AS target_date
+           )
+           INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at, status)
+           SELECT $1,
+                  d.target_date,
+                  (d.target_date::text || ' ' || $3)::timestamp AT TIME ZONE 'Asia/Tashkent',
+                  (d.target_date::text || ' ' || $4)::timestamp AT TIME ZONE 'Asia/Tashkent',
+                  'SCHEDULED'
+             FROM d`,
+          [groupId, dayOffset, startTime, endTime],
+        );
+      };
+
+      await insertLesson(gPrimaryId, 1, '09:00:00', '10:30:00');
+      await insertLesson(gNonPrimaryId, 1, '09:00:00', '10:30:00');
+      await insertLesson(gNonPrimaryId, 3, '09:00:00', '10:30:00');
+
+      interface LessonSnapshot {
+        id: string;
+        group_id: string;
+        lesson_date: string;
+        scheduled_start_at: string;
+        scheduled_end_at: string;
+        status: string;
+        created_at: string;
+      }
+
+      interface MembershipSnapshot {
+        id: string;
+        branch_id: string;
+        student_id: string;
+        group_id: string;
+        subject_id: string;
+        effective_from: string;
+        effective_to: string | null;
+        created_at: string;
+      }
+
+      const fetchLessons = async (): Promise<Map<string, LessonSnapshot>> => {
+        const res = await adminPool.query<LessonSnapshot>(
+          `SELECT id,
+                  group_id,
+                  lesson_date::text AS lesson_date,
+                  scheduled_start_at::text AS scheduled_start_at,
+                  scheduled_end_at::text AS scheduled_end_at,
+                  status::text AS status,
+                  created_at::text AS created_at
+             FROM lessons
+            ORDER BY id`,
+        );
+        return new Map(res.rows.map((r) => [r.id, r]));
+      };
+
+      const fetchMemberships = async (): Promise<Map<string, MembershipSnapshot>> => {
+        const res = await adminPool.query<MembershipSnapshot>(
+          `SELECT id,
+                  branch_id,
+                  student_id,
+                  group_id,
+                  subject_id,
+                  effective_from::text AS effective_from,
+                  effective_to::text AS effective_to,
+                  created_at::text AS created_at
+             FROM group_memberships
+            ORDER BY id`,
+        );
+        return new Map(res.rows.map((r) => [r.id, r]));
+      };
+
+      const beforeLessons = await fetchLessons();
+      const beforeMemberships = await fetchMemberships();
+      expect(beforeLessons.size).toBe(3);
+      expect(beforeMemberships.size).toBe(2);
+
+      // Run migration 0004 and subsequent migrations
+      const applied = await applyMigrations(adminDatabaseUrl);
+      expect(applied).toContain('0004_phase1_branch_scoped_subjects.sql');
+
+      // Verify subject split occurred cleanly
+      const subjectsRes = await adminPool.query<{ id: string; branch_id: string }>(
+        `SELECT id, branch_id FROM subjects WHERE name = 'Ingliz tili'`,
+      );
+      expect(subjectsRes.rows.length).toBe(2);
+      const primarySubjectId = subjectsRes.rows.find((s) => s.branch_id === primaryBranchId)!.id;
+      const nonPrimarySubjectId = subjectsRes.rows.find((s) => s.branch_id === nonPrimaryBranchId)!.id;
+      expect(primarySubjectId).toBe(legacySubjectId);
+      expect(nonPrimarySubjectId).not.toBe(legacySubjectId);
+
+      // Verify groups preserved IDs and branch ownership and point to their branch-specific subject
+      const groupsRes = await adminPool.query<{ id: string; branch_id: string; subject_id: string }>(
+        `SELECT id, branch_id, subject_id FROM groups`,
+      );
+      expect(groupsRes.rows.length).toBe(2);
+      expect(groupsRes.rows.find((g) => g.id === gPrimaryId)).toEqual({
+        id: gPrimaryId,
+        branch_id: primaryBranchId,
+        subject_id: primarySubjectId,
+      });
+      expect(groupsRes.rows.find((g) => g.id === gNonPrimaryId)).toEqual({
+        id: gNonPrimaryId,
+        branch_id: nonPrimaryBranchId,
+        subject_id: nonPrimarySubjectId,
+      });
+
+      // Verify all lessons preserved exact IDs, group_id, timestamps, and status with no loss or duplication
+      const afterLessons = await fetchLessons();
+      expect(afterLessons.size).toBe(beforeLessons.size);
+      expect(new Set(afterLessons.keys())).toEqual(new Set(beforeLessons.keys()));
+      for (const [lessonId, before] of beforeLessons) {
+        expect(afterLessons.get(lessonId)).toEqual(before);
+      }
+
+      // Verify all memberships remained intact with updated branch-specific subject_id
+      const afterMemberships = await fetchMemberships();
+      expect(afterMemberships.size).toBe(beforeMemberships.size);
+      expect(new Set(afterMemberships.keys())).toEqual(new Set(beforeMemberships.keys()));
+      for (const [memId, before] of beforeMemberships) {
+        const after = afterMemberships.get(memId)!;
+        const expectedSubjectId =
+          before.branch_id === primaryBranchId ? primarySubjectId : nonPrimarySubjectId;
+        expect(after).toEqual({ ...before, subject_id: expectedSubjectId });
+      }
+
+      // Verify gm_check_lesson_overlaps trigger remains enabled
+      const triggerCheck = await adminPool.query<{ tgname: string; tgenabled: string }>(
+        `SELECT tgname, tgenabled
+           FROM pg_trigger
+          WHERE tgrelid = 'group_memberships'::regclass
+            AND tgname = 'gm_check_lesson_overlaps'
+            AND NOT tgisinternal`,
+      );
+      expect(triggerCheck.rows).toEqual([{ tgname: 'gm_check_lesson_overlaps', tgenabled: 'O' }]);
+
+      // Verify lesson-overlap protection continues working after migration
+      const otherSubjectId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (branch_id, name) VALUES ($1, 'Tarix') RETURNING id`,
+          [nonPrimaryBranchId],
+        )
+      ).rows[0]!.id;
+
+      const conflictingGroupId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'Tarix Conflict-1', 'ODD', '09:00', '10:30') RETURNING id`,
+          [nonPrimaryBranchId, otherSubjectId],
+        )
+      ).rows[0]!.id;
+
+      await insertLesson(conflictingGroupId, 1, '09:00:00', '10:30:00');
+
+      await expect(
+        adminPool.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, now())`,
+          [nonPrimaryBranchId, studentNonPrimaryId, conflictingGroupId, otherSubjectId],
+        ),
+      ).rejects.toMatchObject({ code: '23P01', message: expect.stringMatching(/STUDENT_LESSON_OVERLAP/i) });
+    });
+  });
+
   it('preserves historical MANAGER audit_logs rows intact when migration 0003 removes MANAGER from user_role', async () => {
     await withTempPgAtMigration('0002_slice2_academics.sql', async ({ adminPool, adminDatabaseUrl }) => {
       await adminPool.query(
