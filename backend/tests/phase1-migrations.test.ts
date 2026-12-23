@@ -217,6 +217,263 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
     });
   });
 
+  it('C1 regression: migration 0004 preserves active and historical (closed) memberships across subject branch split and keeps constraints active', async () => {
+    await withTempPgAtMigration('0002_slice2_academics.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      // Seed 2 branches and sort by UUID so we deterministically target the non-primary branch (v_branch_ids[2])
+      const branchRows = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name)
+           VALUES ('Chilonzor Historical'), ('Yunusobod Historical')
+           RETURNING id`,
+        )
+      ).rows;
+      const sortedBranches = (
+        await adminPool.query<{ id: string }>(
+          `SELECT id FROM branches WHERE id = ANY($1::uuid[]) ORDER BY id ASC`,
+          [branchRows.map((r) => r.id)],
+        )
+      ).rows;
+      const primaryBranchId = sortedBranches[0]!.id;
+      const nonPrimaryBranchId = sortedBranches[1]!.id;
+
+      // One legacy global subject shared between both branches
+      const legacySubjectId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (name) VALUES ('Fizika') RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      // Groups in both branches referencing the same legacy subject
+      const gPrimaryId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'Physics Primary-1', 'ODD', '09:00', '10:30') RETURNING id`,
+          [primaryBranchId, legacySubjectId],
+        )
+      ).rows[0]!.id;
+
+      const gNonPrimaryOldId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'Physics Split-1', 'ODD', '11:00', '12:30') RETURNING id`,
+          [nonPrimaryBranchId, legacySubjectId],
+        )
+      ).rows[0]!.id;
+
+      const gNonPrimaryCurrentId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'Physics Split-2', 'EVEN', '14:00', '15:30') RETURNING id`,
+          [nonPrimaryBranchId, legacySubjectId],
+        )
+      ).rows[0]!.id;
+
+      const studentPrimaryId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO students (branch_id, full_name) VALUES ($1, 'Sardor Primary') RETURNING id`,
+          [primaryBranchId],
+        )
+      ).rows[0]!.id;
+
+      const studentNonPrimaryId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO students (branch_id, full_name) VALUES ($1, 'Dilshod Historical') RETURNING id`,
+          [nonPrimaryBranchId],
+        )
+      ).rows[0]!.id;
+
+      // Active membership in primary branch
+      const activePrimaryMemId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, now()) RETURNING id`,
+          [primaryBranchId, studentPrimaryId, gPrimaryId, legacySubjectId],
+        )
+      ).rows[0]!.id;
+
+      // Historical (closed) membership in non-primary branch from 30 days ago to 7 days ago.
+      // Temporarily disable gm_enforce_rules only during fixture setup to simulate aged pre-0004 history,
+      // then re-enable before running migrations.
+      await adminPool.query(`ALTER TABLE group_memberships DISABLE TRIGGER gm_enforce_rules`);
+      const closedNonPrimaryMemId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO group_memberships
+             (branch_id, student_id, group_id, subject_id, effective_from, effective_to, created_at)
+           VALUES (
+             $1,
+             $2,
+             $3,
+             $4,
+             now() - interval '30 days',
+             now() - interval '7 days',
+             now() - interval '30 days'
+           )
+           RETURNING id`,
+          [nonPrimaryBranchId, studentNonPrimaryId, gNonPrimaryOldId, legacySubjectId],
+        )
+      ).rows[0]!.id;
+      await adminPool.query(`ALTER TABLE group_memberships ENABLE TRIGGER gm_enforce_rules`);
+
+      // Active membership for the same student in a second group in the non-primary branch
+      const activeNonPrimaryMemId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, now()) RETURNING id`,
+          [nonPrimaryBranchId, studentNonPrimaryId, gNonPrimaryCurrentId, legacySubjectId],
+        )
+      ).rows[0]!.id;
+
+      interface MembershipSnapshot {
+        id: string;
+        branch_id: string;
+        student_id: string;
+        group_id: string;
+        subject_id: string;
+        effective_from: string;
+        effective_to: string | null;
+        created_at: string;
+      }
+
+      const fetchSnapshot = async (): Promise<Map<string, MembershipSnapshot>> => {
+        const res = await adminPool.query<MembershipSnapshot>(
+          `SELECT id,
+                  branch_id,
+                  student_id,
+                  group_id,
+                  subject_id,
+                  effective_from::text AS effective_from,
+                  effective_to::text AS effective_to,
+                  created_at::text AS created_at
+             FROM group_memberships
+            ORDER BY id`,
+        );
+        return new Map(res.rows.map((row) => [row.id, row]));
+      };
+
+      const beforeMap = await fetchSnapshot();
+      expect(beforeMap.size).toBe(3);
+
+      // Apply remaining migrations (0003, 0004, ...)
+      const applied = await applyMigrations(adminDatabaseUrl);
+      expect(applied).toContain('0003_phase1_rbac_and_teacher_branch.sql');
+      expect(applied).toContain('0004_phase1_branch_scoped_subjects.sql');
+
+      // Confirm subject-splitting path actually executed and created a distinct branch-scoped subject
+      const subjectsRes = await adminPool.query<{ id: string; branch_id: string; name: string }>(
+        `SELECT id, branch_id, name FROM subjects WHERE name = 'Fizika' ORDER BY branch_id ASC`,
+      );
+      expect(subjectsRes.rows.length).toBe(2);
+
+      const primarySubject = subjectsRes.rows.find((s) => s.branch_id === primaryBranchId);
+      const nonPrimarySubject = subjectsRes.rows.find((s) => s.branch_id === nonPrimaryBranchId);
+      expect(primarySubject).toBeDefined();
+      expect(nonPrimarySubject).toBeDefined();
+      expect(primarySubject!.id).toBe(legacySubjectId);
+      expect(nonPrimarySubject!.id).not.toBe(legacySubjectId);
+
+      // Verify all active and historical membership rows preserved all immutable fields
+      // and updated subject_id to their branch-specific subject
+      const afterMap = await fetchSnapshot();
+      expect(afterMap.size).toBe(3);
+
+      const expectedSubjects = new Map<string, string>([
+        [activePrimaryMemId, primarySubject!.id],
+        [closedNonPrimaryMemId, nonPrimarySubject!.id],
+        [activeNonPrimaryMemId, nonPrimarySubject!.id],
+      ]);
+
+      for (const [memId, expectedSubjectId] of expectedSubjects) {
+        const before = beforeMap.get(memId)!;
+        const after = afterMap.get(memId)!;
+        expect(after).toBeDefined();
+        expect(after.id).toBe(before.id);
+        expect(after.student_id).toBe(before.student_id);
+        expect(after.group_id).toBe(before.group_id);
+        expect(after.branch_id).toBe(before.branch_id);
+        expect(after.effective_from).toBe(before.effective_from);
+        expect(after.effective_to).toBe(before.effective_to);
+        expect(after.created_at).toBe(before.created_at);
+        expect(after.subject_id).toBe(expectedSubjectId);
+      }
+
+      // Specifically confirm historical membership remained closed with its original effective_to
+      expect(afterMap.get(closedNonPrimaryMemId)!.effective_to).not.toBeNull();
+      expect(afterMap.get(activePrimaryMemId)!.effective_to).toBeNull();
+      expect(afterMap.get(activeNonPrimaryMemId)!.effective_to).toBeNull();
+
+      // Verify gm_group_same_branch_subject_fk is restored, validated, and actively enforced
+      const fkCheck = await adminPool.query<{ conname: string; convalidated: boolean }>(
+        `SELECT conname, convalidated
+           FROM pg_constraint
+          WHERE conname = 'gm_group_same_branch_subject_fk'`,
+      );
+      expect(fkCheck.rows).toEqual([
+        { conname: 'gm_group_same_branch_subject_fk', convalidated: true },
+      ]);
+
+      const extraStudentId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO students (branch_id, full_name) VALUES ($1, 'FK Probe Student') RETURNING id`,
+          [nonPrimaryBranchId],
+        )
+      ).rows[0]!.id;
+
+      await expect(
+        adminPool.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, now())`,
+          [nonPrimaryBranchId, extraStudentId, gNonPrimaryCurrentId, legacySubjectId],
+        ),
+      ).rejects.toMatchObject({ code: '23503', constraint: 'gm_group_same_branch_subject_fk' });
+
+      // Verify gm_enforce_rules trigger is enabled and actively blocks illegal mutations
+      const triggerCheck = await adminPool.query<{ tgname: string; tgenabled: string }>(
+        `SELECT tgname, tgenabled
+           FROM pg_trigger
+          WHERE tgrelid = 'group_memberships'::regclass
+            AND tgname = 'gm_enforce_rules'
+            AND NOT tgisinternal`,
+      );
+      expect(triggerCheck.rows).toEqual([{ tgname: 'gm_enforce_rules', tgenabled: 'O' }]);
+
+      // Active membership: mutating subject_id is rejected by gm_enforce_rules
+      await expect(
+        adminPool.query(
+          `UPDATE group_memberships SET subject_id = $1 WHERE id = $2`,
+          [legacySubjectId, activeNonPrimaryMemId],
+        ),
+      ).rejects.toThrow(/Only closing effective_to is allowed on membership/i);
+
+      // Backdated insert is rejected by gm_enforce_rules
+      await expect(
+        adminPool.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, now() - interval '2 days')`,
+          [nonPrimaryBranchId, extraStudentId, gNonPrimaryCurrentId, nonPrimarySubject!.id],
+        ),
+      ).rejects.toThrow(/Backdating membership is prohibited/i);
+
+      // Historical (closed) membership immutability: UPDATE and DELETE are rejected
+      await expect(
+        adminPool.query(
+          `UPDATE group_memberships SET effective_to = now() + interval '1 day' WHERE id = $1`,
+          [closedNonPrimaryMemId],
+        ),
+      ).rejects.toThrow(/Closed membership cannot be modified/i);
+
+      await expect(
+        adminPool.query(
+          `UPDATE group_memberships SET subject_id = $1 WHERE id = $2`,
+          [legacySubjectId, closedNonPrimaryMemId],
+        ),
+      ).rejects.toThrow(/Closed membership cannot be modified/i);
+
+      await expect(
+        adminPool.query(`DELETE FROM group_memberships WHERE id = $1`, [closedNonPrimaryMemId]),
+      ).rejects.toThrow(/DELETE is prohibited on group_memberships/i);
+    });
+  });
+
   it('preserves historical MANAGER audit_logs rows intact when migration 0003 removes MANAGER from user_role', async () => {
     await withTempPgAtMigration('0002_slice2_academics.sql', async ({ adminPool, adminDatabaseUrl }) => {
       await adminPool.query(
