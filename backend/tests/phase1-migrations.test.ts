@@ -474,6 +474,240 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
     });
   });
 
+  it('C1.2 regression: migration 0004 splits multiple shared legacy subjects across 3+ branches preserving active and historical memberships', async () => {
+    await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      // Seed 3 branches and sort by UUID so primary (v_branch_ids[1]) and non-primary (v_branch_ids[2..3]) are deterministic
+      const insertedBranches = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name)
+           VALUES ('Chilonzor Multi'), ('Yunusobod Multi'), ('Mirzo Ulugbek Multi')
+           RETURNING id`,
+        )
+      ).rows;
+      const sortedBranches = (
+        await adminPool.query<{ id: string }>(
+          `SELECT id FROM branches WHERE id = ANY($1::uuid[]) ORDER BY id ASC`,
+          [insertedBranches.map((r) => r.id)],
+        )
+      ).rows;
+      const primaryBranchId = sortedBranches[0]!.id;
+      const branch2Id = sortedBranches[1]!.id;
+      const branch3Id = sortedBranches[2]!.id;
+      const allBranches = [primaryBranchId, branch2Id, branch3Id];
+
+      // Seed 2 global legacy subjects shared across all 3 branches
+      const legacyAlgebraId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (name) VALUES ('Algebra') RETURNING id`,
+        )
+      ).rows[0]!.id;
+      const legacyKimyoId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (name) VALUES ('Kimyo') RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      // Seed groups referencing both subjects in all 3 branches
+      const groupsByKey = new Map<string, { id: string; branchId: string; subjectName: 'Algebra' | 'Kimyo' }>();
+      for (let i = 0; i < allBranches.length; i++) {
+        const branchId = allBranches[i]!;
+        const algebraGroupId = (
+          await adminPool.query<{ id: string }>(
+            `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+             VALUES ($1, $2, $3, 'ODD', '09:00', '10:30') RETURNING id`,
+            [branchId, legacyAlgebraId, `Algebra B${i + 1}`],
+          )
+        ).rows[0]!.id;
+        groupsByKey.set(`${branchId}:Algebra`, { id: algebraGroupId, branchId, subjectName: 'Algebra' });
+
+        const kimyoGroupId = (
+          await adminPool.query<{ id: string }>(
+            `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+             VALUES ($1, $2, $3, 'EVEN', '14:00', '15:30') RETURNING id`,
+            [branchId, legacyKimyoId, `Kimyo B${i + 1}`],
+          )
+        ).rows[0]!.id;
+        groupsByKey.set(`${branchId}:Kimyo`, { id: kimyoGroupId, branchId, subjectName: 'Kimyo' });
+      }
+
+      // Seed 1 student per branch
+      const studentByBranch = new Map<string, string>();
+      for (let i = 0; i < allBranches.length; i++) {
+        const branchId = allBranches[i]!;
+        const studentId = (
+          await adminPool.query<{ id: string }>(
+            `INSERT INTO students (branch_id, full_name) VALUES ($1, $2) RETURNING id`,
+            [branchId, `Student Multi ${i + 1}`],
+          )
+        ).rows[0]!.id;
+        studentByBranch.set(branchId, studentId);
+      }
+
+      // Seed active memberships across multiple branches & both subjects
+      const activeSpecs: Array<{ branchId: string; subjectName: 'Algebra' | 'Kimyo'; legacySubjectId: string }> = [
+        { branchId: primaryBranchId, subjectName: 'Algebra', legacySubjectId: legacyAlgebraId },
+        { branchId: branch2Id, subjectName: 'Kimyo', legacySubjectId: legacyKimyoId },
+        { branchId: branch3Id, subjectName: 'Algebra', legacySubjectId: legacyAlgebraId },
+      ];
+      for (const spec of activeSpecs) {
+        const grp = groupsByKey.get(`${spec.branchId}:${spec.subjectName}`)!;
+        await adminPool.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, now())`,
+          [spec.branchId, studentByBranch.get(spec.branchId)!, grp.id, spec.legacySubjectId],
+        );
+      }
+
+      // Seed historical (closed) memberships across all 3 branches & both subjects
+      const historicalSpecs: Array<{
+        branchId: string;
+        subjectName: 'Algebra' | 'Kimyo';
+        legacySubjectId: string;
+        fromDaysAgo: number;
+        toDaysAgo: number;
+      }> = [
+        { branchId: primaryBranchId, subjectName: 'Kimyo', legacySubjectId: legacyKimyoId, fromDaysAgo: 40, toDaysAgo: 15 },
+        { branchId: branch2Id, subjectName: 'Algebra', legacySubjectId: legacyAlgebraId, fromDaysAgo: 35, toDaysAgo: 10 },
+        { branchId: branch3Id, subjectName: 'Kimyo', legacySubjectId: legacyKimyoId, fromDaysAgo: 25, toDaysAgo: 5 },
+      ];
+      await adminPool.query(`ALTER TABLE group_memberships DISABLE TRIGGER gm_enforce_rules`);
+      for (const spec of historicalSpecs) {
+        const grp = groupsByKey.get(`${spec.branchId}:${spec.subjectName}`)!;
+        await adminPool.query(
+          `INSERT INTO group_memberships
+             (branch_id, student_id, group_id, subject_id, effective_from, effective_to, created_at)
+           VALUES (
+             $1,
+             $2,
+             $3,
+             $4,
+             now() - ($5 || ' days')::interval,
+             now() - ($6 || ' days')::interval,
+             now() - ($5 || ' days')::interval
+           )`,
+          [
+            spec.branchId,
+            studentByBranch.get(spec.branchId)!,
+            grp.id,
+            spec.legacySubjectId,
+            spec.fromDaysAgo,
+            spec.toDaysAgo,
+          ],
+        );
+      }
+      await adminPool.query(`ALTER TABLE group_memberships ENABLE TRIGGER gm_enforce_rules`);
+
+      interface MembershipRow {
+        id: string;
+        branch_id: string;
+        student_id: string;
+        group_id: string;
+        subject_id: string;
+        effective_from: string;
+        effective_to: string | null;
+        created_at: string;
+      }
+
+      const fetchMemberships = async (): Promise<Map<string, MembershipRow>> => {
+        const res = await adminPool.query<MembershipRow>(
+          `SELECT id,
+                  branch_id,
+                  student_id,
+                  group_id,
+                  subject_id,
+                  effective_from::text AS effective_from,
+                  effective_to::text AS effective_to,
+                  created_at::text AS created_at
+             FROM group_memberships
+            ORDER BY id`,
+        );
+        return new Map(res.rows.map((row) => [row.id, row]));
+      };
+
+      const beforeMemberships = await fetchMemberships();
+      expect(beforeMemberships.size).toBe(6);
+
+      // Run remaining migrations (0004, 0005, ...)
+      const applied = await applyMigrations(adminDatabaseUrl);
+      expect(applied).toContain('0004_phase1_branch_scoped_subjects.sql');
+
+      // 1-3. Every legacy subject is branch-scoped: primary branch retains original ID, other branches get distinct new IDs
+      const subjectsRes = await adminPool.query<{ id: string; branch_id: string; name: string }>(
+        `SELECT id, branch_id, name FROM subjects ORDER BY name, branch_id`,
+      );
+      expect(subjectsRes.rows.length).toBe(6);
+      expect(new Set(subjectsRes.rows.map((s) => s.id)).size).toBe(6);
+
+      const subjectIdByBranchAndName = new Map<string, string>(
+        subjectsRes.rows.map((s) => [`${s.branch_id}:${s.name}`, s.id]),
+      );
+
+      expect(subjectIdByBranchAndName.get(`${primaryBranchId}:Algebra`)).toBe(legacyAlgebraId);
+      expect(subjectIdByBranchAndName.get(`${primaryBranchId}:Kimyo`)).toBe(legacyKimyoId);
+
+      for (const nonPrimaryId of [branch2Id, branch3Id]) {
+        const algId = subjectIdByBranchAndName.get(`${nonPrimaryId}:Algebra`);
+        const kimId = subjectIdByBranchAndName.get(`${nonPrimaryId}:Kimyo`);
+        expect(algId).toBeDefined();
+        expect(kimId).toBeDefined();
+        expect(algId).not.toBe(legacyAlgebraId);
+        expect(kimId).not.toBe(legacyKimyoId);
+      }
+
+      // 4. All 6 groups reference their own branch's specific subject
+      const groupsRes = await adminPool.query<{ id: string; branch_id: string; subject_id: string }>(
+        `SELECT id, branch_id, subject_id FROM groups`,
+      );
+      expect(groupsRes.rows.length).toBe(6);
+      const groupSubjectAfter = new Map<string, string>();
+      for (const expected of groupsByKey.values()) {
+        const actual = groupsRes.rows.find((g) => g.id === expected.id);
+        const expectedSubjectId = subjectIdByBranchAndName.get(`${expected.branchId}:${expected.subjectName}`)!;
+        expect(actual).toBeDefined();
+        expect(actual!.branch_id).toBe(expected.branchId);
+        expect(actual!.subject_id).toBe(expectedSubjectId);
+        groupSubjectAfter.set(actual!.id, actual!.subject_id);
+      }
+
+      // 5-6. All active and historical memberships retain original IDs & temporal data; none lost or duplicated
+      const afterMemberships = await fetchMemberships();
+      expect(afterMemberships.size).toBe(beforeMemberships.size);
+      expect(new Set(afterMemberships.keys())).toEqual(new Set(beforeMemberships.keys()));
+
+      let activeCount = 0;
+      let historicalCount = 0;
+      for (const [memId, before] of beforeMemberships) {
+        const after = afterMemberships.get(memId)!;
+        expect(after.id).toBe(before.id);
+        expect(after.student_id).toBe(before.student_id);
+        expect(after.group_id).toBe(before.group_id);
+        expect(after.branch_id).toBe(before.branch_id);
+        expect(after.effective_from).toBe(before.effective_from);
+        expect(after.effective_to).toBe(before.effective_to);
+        expect(after.created_at).toBe(before.created_at);
+        expect(after.subject_id).toBe(groupSubjectAfter.get(before.group_id));
+
+        if (after.effective_to === null) {
+          activeCount++;
+        } else {
+          historicalCount++;
+        }
+      }
+      expect(activeCount).toBe(3);
+      expect(historicalCount).toBe(3);
+
+      // 7. gm_group_same_branch_subject_fk exists and is validated
+      const fkCheck = await adminPool.query<{ conname: string; convalidated: boolean }>(
+        `SELECT conname, convalidated
+           FROM pg_constraint
+          WHERE conname = 'gm_group_same_branch_subject_fk'`,
+      );
+      expect(fkCheck.rows).toEqual([
+        { conname: 'gm_group_same_branch_subject_fk', convalidated: true },
+      ]);
+    });
+  });
+
   it('preserves historical MANAGER audit_logs rows intact when migration 0003 removes MANAGER from user_role', async () => {
     await withTempPgAtMigration('0002_slice2_academics.sql', async ({ adminPool, adminDatabaseUrl }) => {
       await adminPool.query(
