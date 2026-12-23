@@ -1085,6 +1085,24 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
     });
   });
 
+  it('H1 upgrade: migration 0008 applies cleanly onto a database migrated through 0007', async () => {
+    await withTempPgAtMigration('0007_phase1_last_system_admin_guard.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      const applied = await applyMigrations(adminDatabaseUrl);
+      expect(applied).toEqual(['0008_phase1_gta_update_lock_order.sql']);
+
+      const fnDefs = await adminPool.query<{ proname: string; prosrc: string }>(
+        `SELECT proname, prosrc
+           FROM pg_proc
+          WHERE proname IN ('enforce_gta_rules', 'check_gta_lesson_overlaps')`,
+      );
+      const byName = new Map(fnDefs.rows.map((r) => [r.proname, r.prosrc]));
+      expect(byName.get('enforce_gta_rules')).toContain(
+        'pg_advisory_xact_lock(1003, hashtext(OLD.group_id::text))',
+      );
+      expect(byName.get('check_gta_lesson_overlaps')).toContain("IF TG_OP = 'UPDATE'");
+    });
+  });
+
   it('preserves historical MANAGER audit_logs rows intact when migration 0003 removes MANAGER from user_role', async () => {
     await withTempPgAtMigration('0002_slice2_academics.sql', async ({ adminPool, adminDatabaseUrl }) => {
       await adminPool.query(
