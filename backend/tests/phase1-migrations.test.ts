@@ -943,6 +943,148 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
     });
   });
 
+  it('C1.4 regression: groups_immutable_fields and groups_same_branch_subject_fk remain active after migration 0004 subject split', async () => {
+    await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      // Seed 2 branches deterministically ordered by UUID so nonPrimaryBranchId undergoes subject split
+      const insertedBranches = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name)
+           VALUES ('Chilonzor GroupFK'), ('Yunusobod GroupFK')
+           RETURNING id`,
+        )
+      ).rows;
+      const sortedBranches = (
+        await adminPool.query<{ id: string }>(
+          `SELECT id FROM branches WHERE id = ANY($1::uuid[]) ORDER BY id ASC`,
+          [insertedBranches.map((r) => r.id)],
+        )
+      ).rows;
+      const primaryBranchId = sortedBranches[0]!.id;
+      const nonPrimaryBranchId = sortedBranches[1]!.id;
+
+      // One shared legacy subject referenced by groups in both branches
+      const legacySubjectId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (name) VALUES ('Biologiya') RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      const gPrimaryId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'Bio Primary-1', 'ODD', '09:00', '10:30') RETURNING id`,
+          [primaryBranchId, legacySubjectId],
+        )
+      ).rows[0]!.id;
+
+      const gNonPrimaryId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'Bio Split-1', 'EVEN', '14:00', '15:30') RETURNING id`,
+          [nonPrimaryBranchId, legacySubjectId],
+        )
+      ).rows[0]!.id;
+
+      // Execute migration 0004 and subsequent migrations
+      const applied = await applyMigrations(adminDatabaseUrl);
+      expect(applied).toContain('0004_phase1_branch_scoped_subjects.sql');
+
+      // Confirm subject split executed cleanly
+      const subjectsRes = await adminPool.query<{ id: string; branch_id: string }>(
+        `SELECT id, branch_id FROM subjects WHERE name = 'Biologiya'`,
+      );
+      expect(subjectsRes.rows.length).toBe(2);
+      const primarySubjectId = subjectsRes.rows.find((s) => s.branch_id === primaryBranchId)!.id;
+      const nonPrimarySubjectId = subjectsRes.rows.find((s) => s.branch_id === nonPrimaryBranchId)!.id;
+      expect(primarySubjectId).toBe(legacySubjectId);
+      expect(nonPrimarySubjectId).not.toBe(legacySubjectId);
+
+      // 4. Verify constraint & trigger metadata state in PostgreSQL catalogs
+      const triggerCheck = await adminPool.query<{ tgname: string; tgenabled: string }>(
+        `SELECT tgname, tgenabled
+           FROM pg_trigger
+          WHERE tgrelid = 'groups'::regclass
+            AND tgname = 'groups_immutable_fields'
+            AND NOT tgisinternal`,
+      );
+      expect(triggerCheck.rows).toEqual([{ tgname: 'groups_immutable_fields', tgenabled: 'O' }]);
+
+      const fkCheck = await adminPool.query<{ conname: string; convalidated: boolean }>(
+        `SELECT conname, convalidated
+           FROM pg_constraint
+          WHERE conname = 'groups_same_branch_subject_fk'`,
+      );
+      expect(fkCheck.rows).toEqual([
+        { conname: 'groups_same_branch_subject_fk', convalidated: true },
+      ]);
+
+      // 1. groups_immutable_fields rejects updating subject_id (even to another same-branch subject) and branch_id
+      const secondNonPrimarySubjectId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (branch_id, name) VALUES ($1, 'Geografiya') RETURNING id`,
+          [nonPrimaryBranchId],
+        )
+      ).rows[0]!.id;
+
+      await expect(
+        adminPool.query(`UPDATE groups SET subject_id = $1 WHERE id = $2`, [
+          secondNonPrimarySubjectId,
+          gNonPrimaryId,
+        ]),
+      ).rejects.toMatchObject({
+        code: '55000',
+        message: expect.stringMatching(/groups\.subject_id is immutable/i),
+      });
+
+      await expect(
+        adminPool.query(`UPDATE groups SET branch_id = $1 WHERE id = $2`, [
+          primaryBranchId,
+          gNonPrimaryId,
+        ]),
+      ).rejects.toMatchObject({
+        code: '55000',
+        message: expect.stringMatching(/groups\.branch_id is immutable/i),
+      });
+
+      // 2. groups_same_branch_subject_fk rejects cross-branch group creation in both directions
+      await expect(
+        adminPool.query(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'Cross-Branch A->B', 'ODD', '11:00', '12:30')`,
+          [primaryBranchId, nonPrimarySubjectId],
+        ),
+      ).rejects.toMatchObject({ code: '23503', constraint: 'groups_same_branch_subject_fk' });
+
+      await expect(
+        adminPool.query(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'Cross-Branch B->A', 'EVEN', '11:00', '12:30')`,
+          [nonPrimaryBranchId, primarySubjectId],
+        ),
+      ).rejects.toMatchObject({ code: '23503', constraint: 'groups_same_branch_subject_fk' });
+
+      // 3. Valid same-branch group creation and mutable-field updates continue to work
+      const validNewGroup = (
+        await adminPool.query<{ id: string; branch_id: string; subject_id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'Bio Split-2', 'ODD', '16:00', '17:30')
+           RETURNING id, branch_id, subject_id`,
+          [nonPrimaryBranchId, nonPrimarySubjectId],
+        )
+      ).rows[0]!;
+      expect(validNewGroup.branch_id).toBe(nonPrimaryBranchId);
+      expect(validNewGroup.subject_id).toBe(nonPrimarySubjectId);
+
+      const renamed = (
+        await adminPool.query<{ id: string; name: string }>(
+          `UPDATE groups SET name = 'Bio Primary-1 Updated' WHERE id = $1 RETURNING id, name`,
+          [gPrimaryId],
+        )
+      ).rows[0]!;
+      expect(renamed).toEqual({ id: gPrimaryId, name: 'Bio Primary-1 Updated' });
+    });
+  });
+
   it('preserves historical MANAGER audit_logs rows intact when migration 0003 removes MANAGER from user_role', async () => {
     await withTempPgAtMigration('0002_slice2_academics.sql', async ({ adminPool, adminDatabaseUrl }) => {
       await adminPool.query(
