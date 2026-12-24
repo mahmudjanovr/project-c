@@ -1088,7 +1088,7 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
   it('H1 upgrade: migration 0008 applies cleanly onto a database migrated through 0007', async () => {
     await withTempPgAtMigration('0007_phase1_last_system_admin_guard.sql', async ({ adminPool, adminDatabaseUrl }) => {
       const applied = await applyMigrations(adminDatabaseUrl);
-      expect(applied).toEqual(['0008_phase1_gta_update_lock_order.sql']);
+      expect(applied).toContain('0008_phase1_gta_update_lock_order.sql');
 
       const fnDefs = await adminPool.query<{ proname: string; prosrc: string }>(
         `SELECT proname, prosrc
@@ -1100,6 +1100,75 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
         'pg_advisory_xact_lock(1003, hashtext(OLD.group_id::text))',
       );
       expect(byName.get('check_gta_lesson_overlaps')).toContain("IF TG_OP = 'UPDATE'");
+    });
+  });
+
+  it('Migration 0009 upgrade: applies cleanly onto 0008, updates triggers/functions, and grants EXECUTE to educore_app', async () => {
+    await withTempPgAtMigration('0008_phase1_gta_update_lock_order.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      const appRole = 'educore_app';
+      await adminPool.query(
+        `CREATE ROLE "${appRole}" LOGIN PASSWORD 'TempUpgradePass123!' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`,
+      );
+
+      const applied = await applyMigrations(adminDatabaseUrl, appRole);
+      expect(applied).toContain('0009_phase1_lesson_gm_concurrency.sql');
+
+      // Verify lessons_enforce_rules trigger fires on BEFORE INSERT OR UPDATE and is enabled
+      const triggerRes = await adminPool.query<{ tgenabled: string; tgdef: string }>(
+        `SELECT tgenabled, pg_get_triggerdef(oid) AS tgdef
+           FROM pg_trigger
+          WHERE tgrelid = 'lessons'::regclass
+            AND tgname = 'lessons_enforce_rules'
+            AND NOT tgisinternal`,
+      );
+      expect(triggerRes.rows.length).toBe(1);
+      expect(triggerRes.rows[0]!.tgenabled).toBe('O');
+      expect(triggerRes.rows[0]!.tgdef).toMatch(/BEFORE INSERT OR UPDATE ON public\.lessons/i);
+
+      // Verify all updated functions and SECURITY INVOKER + fixed search_path on lock_group_lesson_batch
+      const fnRes = await adminPool.query<{
+        proname: string;
+        prosrc: string;
+        prosecdef: boolean;
+        proconfig: string[] | null;
+      }>(
+        `SELECT proname, prosrc, prosecdef, proconfig
+           FROM pg_proc
+          WHERE proname IN (
+            'enforce_lesson_rules',
+            'check_lesson_overlaps',
+            'enforce_gm_rules',
+            'check_gm_lesson_overlaps',
+            'lock_group_lesson_batch'
+          )`,
+      );
+      const byName = new Map(fnRes.rows.map((r) => [r.proname, r]));
+      expect(byName.get('enforce_lesson_rules')?.prosrc).toContain(
+        'pg_advisory_xact_lock(1003, hashtext(NEW.group_id::text))',
+      );
+      expect(byName.get('check_lesson_overlaps')?.prosrc).toContain(
+        'pg_advisory_xact_lock(1003, hashtext(NEW.group_id::text))',
+      );
+      expect(byName.get('enforce_gm_rules')?.prosrc).toContain(
+        'pg_advisory_xact_lock(1003, hashtext(NEW.group_id::text))',
+      );
+      expect(byName.get('check_gm_lesson_overlaps')?.prosrc).toContain("IF TG_OP = 'UPDATE'");
+
+      const batchFn = byName.get('lock_group_lesson_batch');
+      expect(batchFn).toBeDefined();
+      expect(batchFn!.prosecdef).toBe(false);
+      expect(batchFn!.proconfig).toContain('search_path=public, pg_temp');
+
+      // Verify explicit EXECUTE grant to educore_app
+      const privRes = await adminPool.query<{ can_exec: boolean }>(
+        `SELECT has_function_privilege(
+           $1,
+           'public.lock_group_lesson_batch(uuid, timestamptz, timestamptz)',
+           'EXECUTE'
+         ) AS can_exec`,
+        [appRole],
+      );
+      expect(privRes.rows[0]?.can_exec).toBe(true);
     });
   });
 

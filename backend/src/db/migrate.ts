@@ -90,6 +90,23 @@ export async function applyMigrations(
           `);
         }
       }
+
+      // Grant EXECUTE on lock_group_lesson_batch helper if present (Migration 0009+)
+      const fnExists = await client.query<{ exists: boolean }>(
+        `SELECT EXISTS (
+          SELECT 1
+          FROM pg_proc p
+          JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'public'
+            AND p.proname = 'lock_group_lesson_batch'
+        ) AS exists`,
+      );
+      if (fnExists.rows[0]?.exists) {
+        await client.query(`
+          GRANT EXECUTE ON FUNCTION public.lock_group_lesson_batch(UUID, TIMESTAMPTZ, TIMESTAMPTZ)
+          TO ${escapedRole};
+        `);
+      }
     }
 
     return applied;

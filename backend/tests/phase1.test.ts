@@ -1678,4 +1678,1538 @@ describe('EduCore Phase 1 — RBAC, TOP_MANAGER Parity, Teacher & Subject Branch
       expect(overlapAssign.json().error).toBe('TEACHER_LESSON_OVERLAP');
     }
   });
+
+  it('Migration 0009 (F-H1 + F-M3): deterministic PostgreSQL 16 concurrency barriers, GM close, and GTA close cycle-freedom', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const todayStartIso = `${tashkentDateOffset(0)}T00:00:00+05:00`;
+
+    const openClient = async (): Promise<{ client: pg.Client; pid: number }> => {
+      const client = new pg.Client({
+        connectionString: pgCtx.appDatabaseUrl,
+        options: '-c timezone=Asia/Tashkent',
+      });
+      await client.connect();
+      const pidRes = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      return { client, pid: pidRes.rows[0]!.pid };
+    };
+
+    const waitForAdvisoryLockWait = async (
+      blockedPid: number,
+      classid: number,
+      timeoutMs = 3000,
+    ): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const res = await pgCtx.adminPool.query<{ waiting: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1
+               FROM pg_locks
+              WHERE pid = $1
+                AND locktype = 'advisory'
+                AND classid = $2
+                AND NOT granted
+           ) AS waiting`,
+          [blockedPid, classid],
+        );
+        if (res.rows[0]?.waiting) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const diag = await pgCtx.adminPool.query(
+        `SELECT pid, locktype, classid, objid, granted, mode FROM pg_locks WHERE pid = $1`,
+        [blockedPid],
+      );
+      throw new Error(
+        `Timed out waiting for pid ${blockedPid} to block on advisory lock classid=${classid}. Locks: ${JSON.stringify(diag.rows)}`,
+      );
+    };
+
+    const createSubjectInA = async (name: string): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/subjects',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: { name },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().subject.id as string;
+    };
+
+    const createTeacherInA = async (suffix: string): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/users',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          email: `m0009.t.${suffix}@educore.uz`,
+          fullName: `M0009 Teacher ${suffix}`,
+          password: randomPassword(),
+          role: 'TEACHER',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().user.id as string;
+    };
+
+    const createStudentInA = async (name: string): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/students',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: { fullName: name },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().student.id as string;
+    };
+
+    const createGroupInA = async (
+      name: string,
+      subjId: string = subjectAId,
+      scheduleDays: 'ODD' | 'EVEN' = 'ODD',
+      startTime = '08:00',
+      endTime = '10:00',
+    ): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/groups',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: { subjectId: subjId, name, scheduleDays, startTime, endTime },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().group.id as string;
+    };
+
+    const secondSubjectAId = await createSubjectInA('M0009 Informatika');
+    const raceDate = tashkentDateOffset(12);
+    const slotStart = `${raceDate}T09:00:00+05:00`;
+    const slotEnd = `${raceDate}T10:30:00+05:00`;
+
+    // --- 1A. Lesson INSERT first vs GTA INSERT (F-H1-A) ---
+    {
+      const tId = await createTeacherInA('fh1a');
+      const g1Id = await createGroupInA('M0009 FH1A G1');
+      const g2Id = await createGroupInA('M0009 FH1A G2');
+
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from) VALUES ($1, $2, $3)`,
+        [g2Id, tId, todayStartIso],
+      );
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+         VALUES ($1, $2, $3, $4)`,
+        [g2Id, raceDate, slotStart, slotEnd],
+      );
+
+      const { client: t1 } = await openClient();
+      const { client: t2, pid: t2Pid } = await openClient();
+      try {
+        await t1.query('BEGIN');
+        await t1.query(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4)`,
+          [g1Id, raceDate, slotStart, slotEnd],
+        );
+
+        await t2.query('BEGIN');
+        const t2GtaPromise = t2.query(
+          `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+           VALUES ($1, $2, $3)`,
+          [g1Id, tId, todayStartIso],
+        );
+
+        await waitForAdvisoryLockWait(t2Pid, 1003);
+        await t1.query('COMMIT');
+
+        await expect(t2GtaPromise).rejects.toMatchObject({
+          code: '23P01',
+          message: expect.stringMatching(/TEACHER_LESSON_OVERLAP/i),
+        });
+        await t2.query('ROLLBACK');
+      } finally {
+        await t1.end();
+        await t2.end();
+      }
+    }
+
+    // --- 1B. GTA INSERT first vs Lesson INSERT (F-H1-B) ---
+    {
+      const tId = await createTeacherInA('fh1b');
+      const g1Id = await createGroupInA('M0009 FH1B G1');
+      const g2Id = await createGroupInA('M0009 FH1B G2');
+
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from) VALUES ($1, $2, $3)`,
+        [g2Id, tId, todayStartIso],
+      );
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+         VALUES ($1, $2, $3, $4)`,
+        [g2Id, raceDate, slotStart, slotEnd],
+      );
+
+      const { client: t1 } = await openClient();
+      const { client: t2, pid: t2Pid } = await openClient();
+      try {
+        await t1.query('BEGIN');
+        await t1.query(
+          `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+           VALUES ($1, $2, $3)`,
+          [g1Id, tId, todayStartIso],
+        );
+
+        await t2.query('BEGIN');
+        const t2LessonPromise = t2.query(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4)`,
+          [g1Id, raceDate, slotStart, slotEnd],
+        );
+
+        await waitForAdvisoryLockWait(t2Pid, 1003);
+        await t1.query('COMMIT');
+
+        await expect(t2LessonPromise).rejects.toMatchObject({
+          code: '23P01',
+          message: expect.stringMatching(/TEACHER_LESSON_OVERLAP/i),
+        });
+        await t2.query('ROLLBACK');
+      } finally {
+        await t1.end();
+        await t2.end();
+      }
+    }
+
+    // --- 2A. Lesson INSERT first vs GM INSERT (F-H1-C) ---
+    {
+      const sId = await createStudentInA('M0009 Student FH1C');
+      const g1Id = await createGroupInA('M0009 FH1C G1', subjectAId);
+      const g2Id = await createGroupInA('M0009 FH1C G2', secondSubjectAId);
+
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [branchAId, sId, g2Id, secondSubjectAId, todayStartIso],
+      );
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+         VALUES ($1, $2, $3, $4)`,
+        [g2Id, raceDate, slotStart, slotEnd],
+      );
+
+      const { client: t1 } = await openClient();
+      const { client: t2, pid: t2Pid } = await openClient();
+      try {
+        await t1.query('BEGIN');
+        await t1.query(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4)`,
+          [g1Id, raceDate, slotStart, slotEnd],
+        );
+
+        await t2.query('BEGIN');
+        const t2GmPromise = t2.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [branchAId, sId, g1Id, subjectAId, todayStartIso],
+        );
+
+        await waitForAdvisoryLockWait(t2Pid, 1003);
+        await t1.query('COMMIT');
+
+        await expect(t2GmPromise).rejects.toMatchObject({
+          code: '23P01',
+          message: expect.stringMatching(/STUDENT_LESSON_OVERLAP/i),
+        });
+        await t2.query('ROLLBACK');
+      } finally {
+        await t1.end();
+        await t2.end();
+      }
+    }
+
+    // --- 2B. GM INSERT first vs Lesson INSERT (F-H1-D) ---
+    {
+      const sId = await createStudentInA('M0009 Student FH1D');
+      const g1Id = await createGroupInA('M0009 FH1D G1', subjectAId);
+      const g2Id = await createGroupInA('M0009 FH1D G2', secondSubjectAId);
+
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [branchAId, sId, g2Id, secondSubjectAId, todayStartIso],
+      );
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+         VALUES ($1, $2, $3, $4)`,
+        [g2Id, raceDate, slotStart, slotEnd],
+      );
+
+      const { client: t1 } = await openClient();
+      const { client: t2, pid: t2Pid } = await openClient();
+      try {
+        await t1.query('BEGIN');
+        await t1.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [branchAId, sId, g1Id, subjectAId, todayStartIso],
+        );
+
+        await t2.query('BEGIN');
+        const t2LessonPromise = t2.query(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4)`,
+          [g1Id, raceDate, slotStart, slotEnd],
+        );
+
+        await waitForAdvisoryLockWait(t2Pid, 1003);
+        await t1.query('COMMIT');
+
+        await expect(t2LessonPromise).rejects.toMatchObject({
+          code: '23P01',
+          message: expect.stringMatching(/STUDENT_LESSON_OVERLAP/i),
+        });
+        await t2.query('ROLLBACK');
+      } finally {
+        await t1.end();
+        await t2.end();
+      }
+    }
+
+    // --- 3. Advisory-lock rollback release (F-H1-E) ---
+    {
+      const sId = await createStudentInA('M0009 Student Rollback');
+      const g1Id = await createGroupInA('M0009 Rollback G1', subjectAId);
+      const g2Id = await createGroupInA('M0009 Rollback G2', secondSubjectAId);
+
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [branchAId, sId, g2Id, secondSubjectAId, todayStartIso],
+      );
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+         VALUES ($1, $2, $3, $4)`,
+        [g2Id, raceDate, slotStart, slotEnd],
+      );
+
+      const { client: t1 } = await openClient();
+      const { client: t2, pid: t2Pid } = await openClient();
+      try {
+        await t1.query('BEGIN');
+        await t1.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [branchAId, sId, g1Id, subjectAId, todayStartIso],
+        );
+
+        await t2.query('BEGIN');
+        const t2LessonPromise = t2.query(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [g1Id, raceDate, slotStart, slotEnd],
+        );
+
+        await waitForAdvisoryLockWait(t2Pid, 1003);
+        await t1.query('ROLLBACK');
+
+        const res = await t2LessonPromise;
+        expect(res.rowCount).toBe(1);
+        await t2.query('COMMIT');
+      } finally {
+        await t1.end();
+        await t2.end();
+      }
+    }
+
+    // --- 4. Concurrent same-group overlapping lesson INSERT (F-H1-F) ---
+    {
+      const gId = await createGroupInA('M0009 Same Group Overlap');
+      const { client: t1 } = await openClient();
+      const { client: t2, pid: t2Pid } = await openClient();
+      try {
+        await t1.query('BEGIN');
+        await t1.query(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4)`,
+          [gId, raceDate, `${raceDate}T09:00:00+05:00`, `${raceDate}T10:30:00+05:00`],
+        );
+
+        await t2.query('BEGIN');
+        const t2OverlapPromise = t2.query(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4)`,
+          [gId, raceDate, `${raceDate}T09:30:00+05:00`, `${raceDate}T11:00:00+05:00`],
+        );
+
+        await waitForAdvisoryLockWait(t2Pid, 1003);
+        await t1.query('COMMIT');
+
+        await expect(t2OverlapPromise).rejects.toMatchObject({ code: '23P01' });
+        await t2.query('ROLLBACK');
+      } finally {
+        await t1.end();
+        await t2.end();
+      }
+    }
+
+    // --- 5. GM close acquires neither 1002 nor 1003 (F-M3) ---
+    {
+      const sId = await createStudentInA('M0009 Student GMClose');
+      const gId = await createGroupInA('M0009 GMClose G', subjectAId);
+      const memId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+          [branchAId, sId, gId, subjectAId, todayStartIso],
+        )
+      ).rows[0]!.id;
+
+      const { client: t1, pid: t1Pid } = await openClient();
+      try {
+        await t1.query('BEGIN');
+        await t1.query(
+          `UPDATE group_memberships SET effective_to = now() + interval '1 day' WHERE id = $1`,
+          [memId],
+        );
+
+        const heldLocks = await pgCtx.adminPool.query<{ classid: number }>(
+          `SELECT DISTINCT classid
+             FROM pg_locks
+            WHERE pid = $1
+              AND locktype = 'advisory'
+              AND granted = true`,
+          [t1Pid],
+        );
+        const classIds = heldLocks.rows.map((r) => r.classid);
+        expect(classIds).not.toContain(1002);
+        expect(classIds).not.toContain(1003);
+        await t1.query('COMMIT');
+      } finally {
+        await t1.end();
+      }
+    }
+
+    // --- 6. GTA close exception (row(GTA) -> 1003) cycle-freedom proof ---
+    {
+      const tOrigId = await createTeacherInA('gta-exc-1');
+      const tNewId = await createTeacherInA('gta-exc-2');
+      const gId = await createGroupInA('M0009 GTA Exc G');
+      const gtaId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+           VALUES ($1, $2, $3) RETURNING id`,
+          [gId, tOrigId, todayStartIso],
+        )
+      ).rows[0]!.id;
+
+      const { client: t1 } = await openClient();
+      const { client: t2 } = await openClient();
+      try {
+        // t1 holds FOR NO KEY UPDATE on row(GTA) (same tuple lock ExecUpdate takes before BEFORE UPDATE)
+        await t1.query('BEGIN');
+        await t1.query(`SELECT id FROM group_teacher_assignments WHERE id = $1 FOR NO KEY UPDATE`, [
+          gtaId,
+        ]);
+
+        // t2 acquires 1003(G) in BEFORE INSERT and hits GiST exclusion on GTA_old (HEAP_XMAX_IS_LOCKED_ONLY):
+        // must reject immediately with 23P01 without blocking on t1 or causing 40P01
+        await t2.query('BEGIN');
+        await expect(
+          t2.query(
+            `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+             VALUES ($1, $2, $3)`,
+            [gId, tNewId, todayStartIso],
+          ),
+        ).rejects.toMatchObject({ code: '23P01' });
+        await t2.query('ROLLBACK');
+
+        // t1 proceeds to close GTA_old and commits cleanly
+        await t1.query(
+          `UPDATE group_teacher_assignments SET effective_to = now() + interval '1 hour' WHERE id = $1`,
+          [gtaId],
+        );
+        await t1.query('COMMIT');
+      } finally {
+        await t1.end();
+        await t2.end();
+      }
+    }
+  });
+
+  it('Migration 0009 (Route Pre-Locking): group PATCH vs reschedule, handoff batch lock, idempotent generate, and concurrent partial group PATCHes', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const todayStartIso = `${tashkentDateOffset(0)}T00:00:00+05:00`;
+
+    const openClient = async (): Promise<{ client: pg.Client; pid: number }> => {
+      const client = new pg.Client({
+        connectionString: pgCtx.appDatabaseUrl,
+        options: '-c timezone=Asia/Tashkent',
+      });
+      await client.connect();
+      const pidRes = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      return { client, pid: pidRes.rows[0]!.pid };
+    };
+
+    const waitForWaiterCount = async (
+      classid: number,
+      expectedCount: number,
+      timeoutMs = 4000,
+    ): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const res = await pgCtx.adminPool.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt
+             FROM pg_locks
+            WHERE locktype = 'advisory'
+              AND classid = $1
+              AND NOT granted`,
+          [classid],
+        );
+        if (Number(res.rows[0]?.cnt ?? 0) >= expectedCount) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const diag = await pgCtx.adminPool.query(
+        `SELECT pid, locktype, classid, objid, granted, mode FROM pg_locks WHERE locktype = 'advisory' AND classid = $1`,
+        [classid],
+      );
+      throw new Error(
+        `Timed out waiting for ${expectedCount} waiters on classid=${classid}. Advisory locks: ${JSON.stringify(diag.rows)}`,
+      );
+    };
+
+    const waitForTupleWaiterCount = async (
+      relName: string,
+      expectedCount: number,
+      timeoutMs = 4000,
+    ): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const res = await pgCtx.adminPool.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt
+             FROM pg_locks l
+             JOIN pg_stat_activity a ON a.pid = l.pid
+            WHERE l.granted = false
+              AND l.locktype IN ('tuple', 'transactionid')
+              AND a.query ILIKE $1`,
+          [`%${relName}%`],
+        );
+        if (Number(res.rows[0]?.cnt ?? 0) >= expectedCount) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const diag = await pgCtx.adminPool.query(
+        `SELECT l.pid, l.locktype, l.granted, l.mode, a.query
+           FROM pg_locks l
+           JOIN pg_stat_activity a ON a.pid = l.pid
+          WHERE l.granted = false`,
+      );
+      throw new Error(
+        `Timed out waiting for ${expectedCount} row waiters on ${relName}. Waiting locks: ${JSON.stringify(diag.rows)}`,
+      );
+    };
+
+    const createGroupInA = async (
+      name: string,
+      scheduleDays: 'ODD' | 'EVEN' = 'ODD',
+      startTime = '08:00',
+      endTime = '10:00',
+    ): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/groups',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: { subjectId: subjectAId, name, scheduleDays, startTime, endTime },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().group.id as string;
+    };
+
+    const createTeacherInA = async (suffix: string): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/users',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          email: `m0009.rt.${suffix}@educore.uz`,
+          fullName: `M0009 Route Teacher ${suffix}`,
+          password: randomPassword(),
+          role: 'TEACHER',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().user.id as string;
+    };
+
+    const createStudentInA = async (name: string): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/students',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: { fullName: name },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().student.id as string;
+    };
+
+    // --- 7. Group PATCH vs Lesson RESCHEDULED + replacement race ---
+    {
+      const gId = await createGroupInA('M0009 Patch vs Resched', 'ODD', '08:00', '09:30');
+      const d1 = tashkentDateOffset(14);
+      const d2 = tashkentDateOffset(16);
+      const dRep = tashkentDateOffset(17);
+
+      const l1Id = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [gId, d1, `${d1}T08:00:00+05:00`, `${d1}T09:30:00+05:00`],
+        )
+      ).rows[0]!.id;
+      const l2Id = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [gId, d2, `${d2}T08:00:00+05:00`, `${d2}T09:30:00+05:00`],
+        )
+      ).rows[0]!.id;
+
+      const { client: blocker } = await openClient();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(`SELECT pg_advisory_xact_lock(1003, hashtext($1::text))`, [gId]);
+
+        const patchGroupPromise = app.inject({
+          method: 'PATCH',
+          url: `/api/groups/${gId}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { startTime: '09:00', endTime: '10:30' },
+        });
+        const reschedPromise = app.inject({
+          method: 'PATCH',
+          url: `/api/lessons/${l2Id}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: {
+            status: 'RESCHEDULED',
+            replacement: {
+              lessonDate: dRep,
+              scheduledStartAt: `${dRep}T14:00:00+05:00`,
+              scheduledEndAt: `${dRep}T15:30:00+05:00`,
+            },
+          },
+        });
+
+        await waitForWaiterCount(1003, 2);
+        await blocker.query('ROLLBACK');
+
+        const [patchGroupRes, reschedRes] = await Promise.all([patchGroupPromise, reschedPromise]);
+        expect(patchGroupRes.statusCode).toBe(200);
+        expect(reschedRes.statusCode).toBe(200);
+
+        const l1Check = await pgCtx.appConn.pool.query<{ start_hhmm: string; end_hhmm: string }>(
+          `SELECT to_char(scheduled_start_at AT TIME ZONE 'Asia/Tashkent', 'HH24:MI') AS start_hhmm,
+                  to_char(scheduled_end_at AT TIME ZONE 'Asia/Tashkent', 'HH24:MI') AS end_hhmm
+             FROM lessons WHERE id = $1`,
+          [l1Id],
+        );
+        expect(l1Check.rows[0]).toEqual({ start_hhmm: '09:00', end_hhmm: '10:30' });
+
+        const l2Check = await pgCtx.appConn.pool.query<{ status: string }>(
+          `SELECT status::text FROM lessons WHERE id = $1`,
+          [l2Id],
+        );
+        expect(l2Check.rows[0]?.status).toBe('RESCHEDULED');
+      } finally {
+        await blocker.end();
+      }
+    }
+
+    // --- 8. Multi-lesson teacher/student handoff lock inversion (1002 -> 1001 & T2 -> T1) ---
+    {
+      const [tLow, tHigh] = [
+        await createTeacherInA('ho-1'),
+        await createTeacherInA('ho-2'),
+      ].sort();
+      const [sLow, sHigh] = [
+        await createStudentInA('M0009 HO Student 1'),
+        await createStudentInA('M0009 HO Student 2'),
+      ].sort();
+
+      const otherSubjRes = await app.inject({
+        method: 'POST',
+        url: '/api/subjects',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: { name: 'M0009 Handoff Subject 2' },
+      });
+      expect(otherSubjRes.statusCode).toBe(201);
+      const otherSubjId = otherSubjRes.json().subject.id as string;
+
+      const g1Id = await createGroupInA('M0009 Handoff G1', 'ODD', '07:00', '08:00');
+      const g2Res = await app.inject({
+        method: 'POST',
+        url: '/api/groups',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          subjectId: otherSubjId,
+          name: 'M0009 Handoff G2',
+          scheduleDays: 'ODD',
+          startTime: '17:00',
+          endTime: '18:00',
+        },
+      });
+      expect(g2Res.statusCode).toBe(201);
+      const g2Id = g2Res.json().group.id as string;
+
+      // G1 hands off teacher from tHigh -> tLow midway through the generation window
+      const handoffDate = tashkentDateOffset(26);
+      const handoffIso = `${handoffDate}T00:00:00+05:00`;
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from, effective_to)
+         VALUES ($1, $2, $3, $4)`,
+        [g1Id, tHigh!, todayStartIso, handoffIso],
+      );
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+         VALUES ($1, $2, $3)`,
+        [g1Id, tLow!, handoffIso],
+      );
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from, effective_to)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [branchAId, sHigh!, g1Id, subjectAId, todayStartIso, handoffIso],
+      );
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [branchAId, sLow!, g1Id, subjectAId, handoffIso],
+      );
+
+      // G2 has tLow and both students on non-overlapping 17:00-18:00
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+         VALUES ($1, $2, $3)`,
+        [g2Id, tLow!, todayStartIso],
+      );
+      for (const sId of [sLow!, sHigh!]) {
+        await pgCtx.appConn.pool.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [branchAId, sId, g2Id, otherSubjId, todayStartIso],
+        );
+      }
+
+      const fromDate = tashkentDateOffset(22);
+      const toDate = tashkentDateOffset(30);
+      const g2LessonDate = tashkentDateOffset(27);
+
+      // Synchronize on tLow (1001) so both G1 generate and G2 insert contend on tLow and students simultaneously
+      const { client: blocker } = await openClient();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(`SELECT pg_advisory_xact_lock(1001, hashtext($1::text))`, [tLow!]);
+
+        const genG1Promise = app.inject({
+          method: 'POST',
+          url: `/api/groups/${g1Id}/lessons/generate`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { fromDate, toDate },
+        });
+        const insertG2Promise = app.inject({
+          method: 'POST',
+          url: `/api/groups/${g2Id}/lessons`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: {
+            lessonDate: g2LessonDate,
+            scheduledStartAt: `${g2LessonDate}T17:00:00+05:00`,
+            scheduledEndAt: `${g2LessonDate}T18:00:00+05:00`,
+          },
+        });
+
+        await waitForWaiterCount(1001, 2);
+        await blocker.query('ROLLBACK');
+
+        const [genRes, insRes] = await Promise.all([genG1Promise, insertG2Promise]);
+        expect(genRes.statusCode).toBe(201);
+        expect(insRes.statusCode).toBe(201);
+        expect(genRes.json().items.length).toBeGreaterThanOrEqual(3);
+      } finally {
+        await blocker.end();
+      }
+    }
+
+    // --- 9. Concurrent identical lesson generation (idempotent under 1003) ---
+    {
+      const gId = await createGroupInA('M0009 Concurrent Generate', 'EVEN', '13:00', '14:30');
+      const fromDate = tashkentDateOffset(32);
+      const toDate = tashkentDateOffset(40);
+
+      const { client: blocker } = await openClient();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(`SELECT pg_advisory_xact_lock(1003, hashtext($1::text))`, [gId]);
+
+        const gen1Promise = app.inject({
+          method: 'POST',
+          url: `/api/groups/${gId}/lessons/generate`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { fromDate, toDate },
+        });
+        const gen2Promise = app.inject({
+          method: 'POST',
+          url: `/api/groups/${gId}/lessons/generate`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { fromDate, toDate },
+        });
+
+        await waitForWaiterCount(1003, 2);
+        await blocker.query('ROLLBACK');
+
+        const [gen1Res, gen2Res] = await Promise.all([gen1Promise, gen2Promise]);
+        expect(gen1Res.statusCode).toBe(201);
+        expect(gen2Res.statusCode).toBe(201);
+
+        const counts = [gen1Res.json().items.length, gen2Res.json().items.length].sort(
+          (a, b) => a - b,
+        );
+        expect(counts[0]).toBe(0);
+        expect(counts[1]).toBeGreaterThanOrEqual(3);
+
+        const dbCount = await pgCtx.appConn.pool.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM lessons WHERE group_id = $1`,
+          [gId],
+        );
+        expect(Number(dbCount.rows[0]?.cnt ?? 0)).toBe(counts[1]);
+      } finally {
+        await blocker.end();
+      }
+    }
+
+    // --- 10. Concurrent partial group PATCH (08:00-10:00 -> Tx1 startTime 09:00, Tx2 endTime 11:00) ---
+    {
+      const gId = await createGroupInA('M0009 Partial Patch', 'ODD', '08:00', '10:00');
+      const futureDate = tashkentDateOffset(42);
+      const lessonId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [gId, futureDate, `${futureDate}T08:00:00+05:00`, `${futureDate}T10:00:00+05:00`],
+        )
+      ).rows[0]!.id;
+
+      const { client: blocker } = await openClient();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(`SELECT pg_advisory_xact_lock(1003, hashtext($1::text))`, [gId]);
+
+        const tx1Promise = app.inject({
+          method: 'PATCH',
+          url: `/api/groups/${gId}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { startTime: '09:00' },
+        });
+        const tx2Promise = app.inject({
+          method: 'PATCH',
+          url: `/api/groups/${gId}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { endTime: '11:00' },
+        });
+
+        await waitForWaiterCount(1003, 2);
+        await blocker.query('ROLLBACK');
+
+        const [tx1Res, tx2Res] = await Promise.all([tx1Promise, tx2Promise]);
+        expect(tx1Res.statusCode).toBe(200);
+        expect(tx2Res.statusCode).toBe(200);
+
+        const groupRow = await pgCtx.appConn.pool.query<{ start_time: string; end_time: string }>(
+          `SELECT start_time::text, end_time::text FROM groups WHERE id = $1`,
+          [gId],
+        );
+        expect(groupRow.rows[0]).toEqual({ start_time: '09:00:00', end_time: '11:00:00' });
+
+        const lessonRow = await pgCtx.appConn.pool.query<{ start_hhmm: string; end_hhmm: string }>(
+          `SELECT to_char(scheduled_start_at AT TIME ZONE 'Asia/Tashkent', 'HH24:MI') AS start_hhmm,
+                  to_char(scheduled_end_at AT TIME ZONE 'Asia/Tashkent', 'HH24:MI') AS end_hhmm
+             FROM lessons WHERE id = $1`,
+          [lessonId],
+        );
+        expect(lessonRow.rows[0]).toEqual({ start_hhmm: '09:00', end_hhmm: '11:00' });
+      } finally {
+        await blocker.end();
+      }
+    }
+
+    // --- 11. Concurrent name-only PATCH and schedule PATCH preserve both changes ---
+    {
+      const gId = await createGroupInA('M0009 Name vs Schedule', 'EVEN', '08:00', '10:00');
+      const futureDate = tashkentDateOffset(44);
+      const lessonId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [gId, futureDate, `${futureDate}T08:00:00+05:00`, `${futureDate}T10:00:00+05:00`],
+        )
+      ).rows[0]!.id;
+
+      const { client: blocker } = await openClient();
+      try {
+        // Hold FOR NO KEY UPDATE on the group row so both PATCHes pass pre-tx read and block on groups(id)
+        await blocker.query('BEGIN');
+        await blocker.query(`SELECT id FROM groups WHERE id = $1 FOR NO KEY UPDATE`, [gId]);
+
+        const namePatchPromise = app.inject({
+          method: 'PATCH',
+          url: `/api/groups/${gId}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { name: 'M0009 Name Updated' },
+        });
+        const schedPatchPromise = app.inject({
+          method: 'PATCH',
+          url: `/api/groups/${gId}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { startTime: '09:30' },
+        });
+
+        await waitForTupleWaiterCount('groups', 2);
+        await blocker.query('ROLLBACK');
+
+        const [nameRes, schedRes] = await Promise.all([namePatchPromise, schedPatchPromise]);
+        expect(nameRes.statusCode).toBe(200);
+        expect(schedRes.statusCode).toBe(200);
+
+        const groupRow = await pgCtx.appConn.pool.query<{
+          name: string;
+          start_time: string;
+          end_time: string;
+        }>(`SELECT name, start_time::text, end_time::text FROM groups WHERE id = $1`, [gId]);
+        expect(groupRow.rows[0]).toEqual({
+          name: 'M0009 Name Updated',
+          start_time: '09:30:00',
+          end_time: '10:00:00',
+        });
+
+        const lessonRow = await pgCtx.appConn.pool.query<{ start_hhmm: string; end_hhmm: string }>(
+          `SELECT to_char(scheduled_start_at AT TIME ZONE 'Asia/Tashkent', 'HH24:MI') AS start_hhmm,
+                  to_char(scheduled_end_at AT TIME ZONE 'Asia/Tashkent', 'HH24:MI') AS end_hhmm
+             FROM lessons WHERE id = $1`,
+          [lessonId],
+        );
+        expect(lessonRow.rows[0]).toEqual({ start_hhmm: '09:30', end_hhmm: '10:00' });
+      } finally {
+        await blocker.end();
+      }
+    }
+  });
+
+  it('Hardening Tasks B & C: rejects CANCELLED/RESCHEDULED reactivation (55000) even under concurrency, and verifies SCHEDULED->COMPLETED acquires no advisory locks', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const todayStartIso = `${tashkentDateOffset(0)}T00:00:00+05:00`;
+
+    const openClient = async (): Promise<{ client: pg.Client; pid: number }> => {
+      const client = new pg.Client({
+        connectionString: pgCtx.appDatabaseUrl,
+        options: '-c timezone=Asia/Tashkent',
+      });
+      await client.connect();
+      const pidRes = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      return { client, pid: pidRes.rows[0]!.pid };
+    };
+
+    const localSubjRes = await app.inject({
+      method: 'POST',
+      url: '/api/subjects',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { name: 'Hardening BC Subject' },
+    });
+    expect(localSubjRes.statusCode).toBe(201);
+    const localSubjectAId = localSubjRes.json().subject.id as string;
+
+    const createGroupInA = async (
+      name: string,
+      startTime = '08:00',
+      endTime = '09:30',
+    ): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/groups',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: { subjectId: localSubjectAId, name, scheduleDays: 'ODD', startTime, endTime },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().group.id as string;
+    };
+
+    const createTeacherInA = async (suffix: string): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/users',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          email: `hardening.bc.${suffix}@educore.uz`,
+          fullName: `Hardening BC Teacher ${suffix}`,
+          password: randomPassword(),
+          role: 'TEACHER',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().user.id as string;
+    };
+
+    const createStudentInA = async (name: string): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/students',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: { fullName: name },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().student.id as string;
+    };
+
+    // --- Task B.1 & B.2: CANCELLED->SCHEDULED and RESCHEDULED->SCHEDULED WITH overlapping active lesson ---
+    {
+      const gId = await createGroupInA('Hardening B Overlap G');
+      const d1 = tashkentDateOffset(46);
+      const d2 = tashkentDateOffset(47);
+
+      const cancelledId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [gId, d1, `${d1}T08:00:00+05:00`, `${d1}T09:30:00+05:00`],
+        )
+      ).rows[0]!.id;
+      await pgCtx.appConn.pool.query(`UPDATE lessons SET status = 'CANCELLED' WHERE id = $1`, [
+        cancelledId,
+      ]);
+
+      // Active overlapping lesson on same slot (allowed because previous was CANCELLED)
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+         VALUES ($1, $2, $3, $4)`,
+        [gId, d1, `${d1}T08:00:00+05:00`, `${d1}T09:30:00+05:00`],
+      );
+
+      await expect(
+        pgCtx.appConn.pool.query(`UPDATE lessons SET status = 'SCHEDULED' WHERE id = $1`, [
+          cancelledId,
+        ]),
+      ).rejects.toMatchObject({
+        code: '55000',
+        message: expect.stringMatching(/Lesson status CANCELLED is final/i),
+      });
+
+      const rescheduledId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [gId, d2, `${d2}T08:00:00+05:00`, `${d2}T09:30:00+05:00`],
+        )
+      ).rows[0]!.id;
+      await pgCtx.appConn.pool.query(`UPDATE lessons SET status = 'RESCHEDULED' WHERE id = $1`, [
+        rescheduledId,
+      ]);
+
+      // Active overlapping lesson on same slot
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+         VALUES ($1, $2, $3, $4)`,
+        [gId, d2, `${d2}T08:00:00+05:00`, `${d2}T09:30:00+05:00`],
+      );
+
+      await expect(
+        pgCtx.appConn.pool.query(`UPDATE lessons SET status = 'SCHEDULED' WHERE id = $1`, [
+          rescheduledId,
+        ]),
+      ).rejects.toMatchObject({
+        code: '55000',
+        message: expect.stringMatching(/Lesson status RESCHEDULED is final/i),
+      });
+    }
+
+    // --- Task B.3: CANCELLED->SCHEDULED and RESCHEDULED->SCHEDULED WITHOUT overlapping lesson ---
+    {
+      const gId = await createGroupInA('Hardening B NoOverlap G');
+      const d1 = tashkentDateOffset(48);
+      const d2 = tashkentDateOffset(49);
+
+      const cancelledId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [gId, d1, `${d1}T08:00:00+05:00`, `${d1}T09:30:00+05:00`],
+        )
+      ).rows[0]!.id;
+      await pgCtx.appConn.pool.query(`UPDATE lessons SET status = 'CANCELLED' WHERE id = $1`, [
+        cancelledId,
+      ]);
+
+      const rescheduledId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [gId, d2, `${d2}T08:00:00+05:00`, `${d2}T09:30:00+05:00`],
+        )
+      ).rows[0]!.id;
+      await pgCtx.appConn.pool.query(`UPDATE lessons SET status = 'RESCHEDULED' WHERE id = $1`, [
+        rescheduledId,
+      ]);
+
+      await expect(
+        pgCtx.appConn.pool.query(`UPDATE lessons SET status = 'SCHEDULED' WHERE id = $1`, [
+          cancelledId,
+        ]),
+      ).rejects.toMatchObject({ code: '55000' });
+
+      await expect(
+        pgCtx.appConn.pool.query(`UPDATE lessons SET status = 'SCHEDULED' WHERE id = $1`, [
+          rescheduledId,
+        ]),
+      ).rejects.toMatchObject({ code: '55000' });
+    }
+
+    // --- Task B.4: Concurrent reactivation attempt vs overlapping lesson/GTA insertion ---
+    {
+      const tId = await createTeacherInA('react-conc');
+      const g1Id = await createGroupInA('Hardening B Conc G1');
+      const g2Id = await createGroupInA('Hardening B Conc G2');
+      const d = tashkentDateOffset(50);
+      const startIso = `${d}T10:00:00+05:00`;
+      const endIso = `${d}T11:30:00+05:00`;
+
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from) VALUES ($1, $2, $3)`,
+        [g2Id, tId, todayStartIso],
+      );
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+         VALUES ($1, $2, $3, $4)`,
+        [g2Id, d, startIso, endIso],
+      );
+
+      const cancelledG1Id = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [g1Id, d, startIso, endIso],
+        )
+      ).rows[0]!.id;
+      await pgCtx.appConn.pool.query(`UPDATE lessons SET status = 'CANCELLED' WHERE id = $1`, [
+        cancelledG1Id,
+      ]);
+
+      const { client: t1 } = await openClient();
+      const { client: t2 } = await openClient();
+      try {
+        // t1 assigns tId to g1Id (holds 1003(g1Id) + 1001(tId)); allowed because g1Id's lesson is CANCELLED
+        await t1.query('BEGIN');
+        await t1.query(
+          `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+           VALUES ($1, $2, $3)`,
+          [g1Id, tId, todayStartIso],
+        );
+
+        // Concurrently, t2 attempts to reactivate cancelledG1Id -> must fail immediately with 55000
+        await t2.query('BEGIN');
+        await expect(
+          t2.query(`UPDATE lessons SET status = 'SCHEDULED' WHERE id = $1`, [cancelledG1Id]),
+        ).rejects.toMatchObject({ code: '55000' });
+        await t2.query('ROLLBACK');
+
+        // t1 commits cleanly; cancelledG1Id remains CANCELLED so zero active teacher overlap exists
+        await t1.query('COMMIT');
+
+        const statusRow = await pgCtx.appConn.pool.query<{ status: string }>(
+          `SELECT status::text FROM lessons WHERE id = $1`,
+          [cancelledG1Id],
+        );
+        expect(statusRow.rows[0]?.status).toBe('CANCELLED');
+      } finally {
+        await t1.end();
+        await t2.end();
+      }
+    }
+
+    // --- Task C: Direct-SQL SCHEDULED -> COMPLETED acquires neither 1003, 1001, nor 1002 ---
+    {
+      const tId = await createTeacherInA('status-only');
+      const sId = await createStudentInA('Hardening C Student');
+      const gId = await createGroupInA('Hardening C StatusOnly G');
+      const d = tashkentDateOffset(0);
+
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from) VALUES ($1, $2, $3)`,
+        [gId, tId, todayStartIso],
+      );
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [branchAId, sId, gId, localSubjectAId, todayStartIso],
+      );
+      const lessonId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [gId, d, `${d}T08:00:00+05:00`, `${d}T09:30:00+05:00`],
+        )
+      ).rows[0]!.id;
+
+      // Dedicated client isolated from fixture setup
+      const { client: opClient, pid: opPid } = await openClient();
+      try {
+        await opClient.query('BEGIN');
+
+        const preLocks = await pgCtx.adminPool.query<{ classid: number }>(
+          `SELECT DISTINCT classid
+             FROM pg_locks
+            WHERE pid = $1 AND locktype = 'advisory' AND granted = true`,
+          [opPid],
+        );
+        expect(preLocks.rows).toEqual([]);
+
+        await opClient.query(`UPDATE lessons SET status = 'COMPLETED' WHERE id = $1`, [lessonId]);
+
+        const postLocks = await pgCtx.adminPool.query<{ classid: number }>(
+          `SELECT DISTINCT classid
+             FROM pg_locks
+            WHERE pid = $1 AND locktype = 'advisory' AND granted = true`,
+          [opPid],
+        );
+        const heldClassIds = postLocks.rows.map((r) => r.classid);
+        expect(heldClassIds).not.toContain(1003);
+        expect(heldClassIds).not.toContain(1001);
+        expect(heldClassIds).not.toContain(1002);
+
+        await opClient.query('COMMIT');
+
+        const check = await pgCtx.appConn.pool.query<{ status: string }>(
+          `SELECT status::text FROM lessons WHERE id = $1`,
+          [lessonId],
+        );
+        expect(check.rows[0]?.status).toBe('COMPLETED');
+      } finally {
+        await opClient.end();
+      }
+    }
+  });
+
+  it('Hardening Task D: PATCH /api/groups/:id vs POST /api/groups/:id/lessons/generate serializes on 1003 and uses fresh committed schedule', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+
+    const openClient = async (): Promise<{ client: pg.Client; pid: number }> => {
+      const client = new pg.Client({
+        connectionString: pgCtx.appDatabaseUrl,
+        options: '-c timezone=Asia/Tashkent',
+      });
+      await client.connect();
+      const pidRes = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      return { client, pid: pidRes.rows[0]!.pid };
+    };
+
+    const waitForWaiterCount = async (
+      classid: number,
+      expectedCount: number,
+      timeoutMs = 4000,
+    ): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const res = await pgCtx.adminPool.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt
+             FROM pg_locks
+            WHERE locktype = 'advisory'
+              AND classid = $1
+              AND NOT granted`,
+          [classid],
+        );
+        if (Number(res.rows[0]?.cnt ?? 0) >= expectedCount) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const diag = await pgCtx.adminPool.query(
+        `SELECT pid, locktype, classid, objid, granted, mode FROM pg_locks WHERE locktype = 'advisory' AND classid = $1`,
+        [classid],
+      );
+      throw new Error(
+        `Timed out waiting for ${expectedCount} waiters on classid=${classid}. Advisory locks: ${JSON.stringify(diag.rows)}`,
+      );
+    };
+
+    const localSubjRes = await app.inject({
+      method: 'POST',
+      url: '/api/subjects',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { name: 'Hardening D Subject' },
+    });
+    expect(localSubjRes.statusCode).toBe(201);
+    const localSubjectAId = localSubjRes.json().subject.id as string;
+
+    const createGroupInA = async (name: string): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/groups',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          subjectId: localSubjectAId,
+          name,
+          scheduleDays: 'ODD',
+          startTime: '08:00',
+          endTime: '10:00',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().group.id as string;
+    };
+
+    // --- D.1: Both routes race concurrently behind 1003(G) barrier ---
+    {
+      const gId = await createGroupInA('Hardening D Race G');
+      const fromDate = tashkentDateOffset(52);
+      const toDate = tashkentDateOffset(60);
+
+      const { client: blocker } = await openClient();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(`SELECT pg_advisory_xact_lock(1003, hashtext($1::text))`, [gId]);
+
+        const patchPromise = app.inject({
+          method: 'PATCH',
+          url: `/api/groups/${gId}`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { startTime: '11:00', endTime: '12:30' },
+        });
+        const genPromise = app.inject({
+          method: 'POST',
+          url: `/api/groups/${gId}/lessons/generate`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { fromDate, toDate },
+        });
+
+        await waitForWaiterCount(1003, 2);
+        await blocker.query('ROLLBACK');
+
+        const [patchRes, genRes] = await Promise.all([patchPromise, genPromise]);
+        expect(patchRes.statusCode).toBe(200);
+        expect(genRes.statusCode).toBe(201);
+        expect(genRes.json().items.length).toBeGreaterThanOrEqual(3);
+
+        const groupRow = await pgCtx.appConn.pool.query<{ start_time: string; end_time: string }>(
+          `SELECT start_time::text, end_time::text FROM groups WHERE id = $1`,
+          [gId],
+        );
+        expect(groupRow.rows[0]).toEqual({ start_time: '11:00:00', end_time: '12:30:00' });
+
+        const lessonRows = await pgCtx.appConn.pool.query<{
+          lesson_date: string;
+          start_hhmm: string;
+          end_hhmm: string;
+        }>(
+          `SELECT lesson_date::text,
+                  to_char(scheduled_start_at AT TIME ZONE 'Asia/Tashkent', 'HH24:MI') AS start_hhmm,
+                  to_char(scheduled_end_at AT TIME ZONE 'Asia/Tashkent', 'HH24:MI') AS end_hhmm
+             FROM lessons
+            WHERE group_id = $1
+            ORDER BY lesson_date ASC`,
+          [gId],
+        );
+        expect(lessonRows.rows.length).toBe(genRes.json().items.length);
+        // No duplicate dates and every lesson matches final 11:00-12:30 schedule
+        const uniqueDates = new Set(lessonRows.rows.map((r) => r.lesson_date));
+        expect(uniqueDates.size).toBe(lessonRows.rows.length);
+        expect(
+          lessonRows.rows.every((r) => r.start_hhmm === '11:00' && r.end_hhmm === '12:30'),
+        ).toBe(true);
+      } finally {
+        await blocker.end();
+      }
+    }
+
+    // --- D.2: Deterministic proof that /generate re-reads fresh committed schedule after unblocking on 1003 ---
+    {
+      const gId = await createGroupInA('Hardening D FreshRead G');
+      const fromDate = tashkentDateOffset(62);
+      const toDate = tashkentDateOffset(70);
+
+      const { client: updater } = await openClient();
+      try {
+        // updater holds 1003(G) and updates group schedule to 14:00-15:30 before committing
+        await updater.query('BEGIN');
+        await updater.query(`SELECT pg_advisory_xact_lock(1003, hashtext($1::text))`, [gId]);
+        await updater.query(
+          `UPDATE groups SET start_time = '14:00', end_time = '15:30', updated_at = now() WHERE id = $1`,
+          [gId],
+        );
+
+        // /generate reads stale 08:00-10:00 pre-tx, then blocks on 1003(G)
+        const genPromise = app.inject({
+          method: 'POST',
+          url: `/api/groups/${gId}/lessons/generate`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { fromDate, toDate },
+        });
+
+        await waitForWaiterCount(1003, 1);
+        await updater.query('COMMIT');
+
+        const genRes = await genPromise;
+        expect(genRes.statusCode).toBe(201);
+        const created = genRes.json().items as Array<{ id: string }>;
+        expect(created.length).toBeGreaterThanOrEqual(3);
+
+        const lessonRows = await pgCtx.appConn.pool.query<{
+          start_hhmm: string;
+          end_hhmm: string;
+        }>(
+          `SELECT to_char(scheduled_start_at AT TIME ZONE 'Asia/Tashkent', 'HH24:MI') AS start_hhmm,
+                  to_char(scheduled_end_at AT TIME ZONE 'Asia/Tashkent', 'HH24:MI') AS end_hhmm
+             FROM lessons
+            WHERE group_id = $1`,
+          [gId],
+        );
+        expect(lessonRows.rows.length).toBe(created.length);
+        expect(
+          lessonRows.rows.every((r) => r.start_hhmm === '14:00' && r.end_hhmm === '15:30'),
+        ).toBe(true);
+      } finally {
+        await updater.end();
+      }
+    }
+  });
+
+  it('Hardening Task E: validates Group PATCH empty body and Lesson PATCH RESCHEDULED replacement & 23514 handling atomically', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+
+    const subjRes = await app.inject({
+      method: 'POST',
+      url: '/api/subjects',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { name: 'Hardening E Subject' },
+    });
+    expect(subjRes.statusCode).toBe(201);
+    const localSubjId = subjRes.json().subject.id as string;
+
+    const gRes = await app.inject({
+      method: 'POST',
+      url: '/api/groups',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        subjectId: localSubjId,
+        name: 'Hardening E Group',
+        scheduleDays: 'ODD',
+        startTime: '09:00',
+        endTime: '10:30',
+      },
+    });
+    expect(gRes.statusCode).toBe(201);
+    const gId = gRes.json().group.id as string;
+
+    // 1. Empty PATCH {} on group is rejected with 400 VALIDATION_ERROR
+    const emptyGroupPatch = await app.inject({
+      method: 'PATCH',
+      url: `/api/groups/${gId}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {},
+    });
+    expect(emptyGroupPatch.statusCode).toBe(400);
+    expect(emptyGroupPatch.json().error).toBe('VALIDATION_ERROR');
+    expect(emptyGroupPatch.json().details).toBeDefined();
+
+    // 2. Partial name-only PATCH succeeds and leaves schedule untouched
+    const nameOnlyPatch = await app.inject({
+      method: 'PATCH',
+      url: `/api/groups/${gId}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { name: 'Hardening E Group Renamed' },
+    });
+    expect(nameOnlyPatch.statusCode).toBe(200);
+    expect(nameOnlyPatch.json().group.name).toBe('Hardening E Group Renamed');
+    expect(nameOnlyPatch.json().group.startTime).toBe('09:00:00');
+    expect(nameOnlyPatch.json().group.endTime).toBe('10:30:00');
+
+    // Create a lesson for Lesson PATCH validation tests
+    const d1 = tashkentDateOffset(72);
+    const d2 = tashkentDateOffset(74);
+    const lessonId = (
+      await pgCtx.appConn.pool.query<{ id: string }>(
+        `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+         VALUES ($1, $2, $3, $4) RETURNING id`,
+        [gId, d1, `${d1}T09:00:00+05:00`, `${d1}T10:30:00+05:00`],
+      )
+    ).rows[0]!.id;
+
+    // 3. RESCHEDULED without replacement -> 400 VALIDATION_ERROR, lesson stays SCHEDULED
+    const missingRepRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/lessons/${lessonId}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { status: 'RESCHEDULED' },
+    });
+    expect(missingRepRes.statusCode).toBe(400);
+    expect(missingRepRes.json().error).toBe('VALIDATION_ERROR');
+
+    // 4. Non-RESCHEDULED with replacement -> 400 VALIDATION_ERROR
+    const extraRepRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/lessons/${lessonId}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        status: 'CANCELLED',
+        replacement: {
+          lessonDate: d2,
+          scheduledStartAt: `${d2}T09:00:00+05:00`,
+          scheduledEndAt: `${d2}T10:30:00+05:00`,
+        },
+      },
+    });
+    expect(extraRepRes.statusCode).toBe(400);
+    expect(extraRepRes.json().error).toBe('VALIDATION_ERROR');
+
+    // 5. RESCHEDULED with inverted replacement timestamps (PostgreSQL 23514) -> 400 INVALID_REPLACEMENT_TIME,
+    //    no raw PG error text exposed, and original lesson rolls back atomically to SCHEDULED
+    const badTimeRepRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/lessons/${lessonId}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        status: 'RESCHEDULED',
+        replacement: {
+          lessonDate: d2,
+          scheduledStartAt: `${d2}T11:00:00+05:00`,
+          scheduledEndAt: `${d2}T09:00:00+05:00`,
+        },
+      },
+    });
+    expect(badTimeRepRes.statusCode).toBe(400);
+    expect(badTimeRepRes.json().error).toBe('INVALID_REPLACEMENT_TIME');
+    expect(String(badTimeRepRes.json().message)).not.toMatch(/lessons_time_order_check|constraint/i);
+
+    const statusAfterRollback = await pgCtx.appConn.pool.query<{ status: string }>(
+      `SELECT status::text FROM lessons WHERE id = $1`,
+      [lessonId],
+    );
+    expect(statusAfterRollback.rows[0]?.status).toBe('SCHEDULED');
+
+    // 6. Valid RESCHEDULED + replacement -> 200, atomic status update + replacement + audit log
+    const validResched = await app.inject({
+      method: 'PATCH',
+      url: `/api/lessons/${lessonId}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        status: 'RESCHEDULED',
+        replacement: {
+          lessonDate: d2,
+          scheduledStartAt: `${d2}T11:00:00+05:00`,
+          scheduledEndAt: `${d2}T12:30:00+05:00`,
+        },
+      },
+    });
+    expect(validResched.statusCode).toBe(200);
+    expect(validResched.json().lesson.status).toBe('RESCHEDULED');
+    expect(validResched.json().replacementLesson.rescheduledFromLessonId).toBe(lessonId);
+
+    // 7. Re-patching a finalized RESCHEDULED lesson -> 409 LESSON_LOCKED_OR_FINAL without raw PG message
+    const finalizedRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/lessons/${lessonId}`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { status: 'CANCELLED' },
+    });
+    expect(finalizedRes.statusCode).toBe(409);
+    expect(finalizedRes.json().error).toBe('LESSON_LOCKED_OR_FINAL');
+    expect(String(finalizedRes.json().message)).not.toMatch(/Lesson status RESCHEDULED is final/i);
+  });
 });

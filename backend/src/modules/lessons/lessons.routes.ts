@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, isNull, lte, notInArray, or } from 'drizzle-orm';
+import { and, asc, eq, gt, isNull, lte, notInArray, or, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
@@ -39,7 +39,23 @@ const updateLessonSchema = z
       .strict()
       .optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.status === 'RESCHEDULED' && !data.replacement) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['replacement'],
+        message: 'Dars ko‘chirilganda yangi dars vaqti (replacement) kiritilishi shart.',
+      });
+    }
+    if (data.status !== 'RESCHEDULED' && data.replacement !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['replacement'],
+        message: 'replacement faqat RESCHEDULED holati uchun yuborilishi mumkin.',
+      });
+    }
+  });
 
 const idParamSchema = z.object({ id: z.string().uuid() });
 
@@ -152,50 +168,85 @@ export async function registerLessonRoutes(app: FastifyInstance): Promise<void> 
         return reply.code(403).send({ error: 'FORBIDDEN' });
       }
 
-      const targetDates = getScheduleDates(
-        parsed.data.fromDate,
-        parsed.data.toDate,
-        group.scheduleDays,
-      );
-
       try {
         const createdLessons = await app.db.transaction(async (tx) => {
+          await tx.execute(
+            sql`SELECT pg_advisory_xact_lock(1003, hashtext(${group.id}::text))`,
+          );
+
+          const freshGroupRows = await tx
+            .select()
+            .from(groups)
+            .where(eq(groups.id, group.id))
+            .limit(1);
+          const currentGroup = freshGroupRows[0];
+          if (!currentGroup) {
+            return null;
+          }
+
+          const targetDates = getScheduleDates(
+            parsed.data.fromDate,
+            parsed.data.toDate,
+            currentGroup.scheduleDays,
+          );
+
           const existingActive = await tx
             .select({ lessonDate: lessons.lessonDate })
             .from(lessons)
             .where(
               and(
-                eq(lessons.groupId, group.id),
+                eq(lessons.groupId, currentGroup.id),
                 notInArray(lessons.status, ['CANCELLED', 'RESCHEDULED']),
               ),
             );
           const existingSet = new Set(existingActive.map((l) => l.lessonDate));
 
-          const inserted = [];
-          for (const dateStr of targetDates) {
-            if (existingSet.has(dateStr)) continue;
-            const startAt = toTashkentTimestamp(dateStr, group.startTime);
-            const endAt = toTashkentTimestamp(dateStr, group.endTime);
+          const plannedLessons = targetDates
+            .filter((dateStr) => !existingSet.has(dateStr))
+            .map((dateStr) => ({
+              dateStr,
+              startAt: toTashkentTimestamp(dateStr, currentGroup.startTime),
+              endAt: toTashkentTimestamp(dateStr, currentGroup.endTime),
+            }));
 
-            const [row] = await tx
-              .insert(lessons)
-              .values({
-                groupId: group.id,
-                lessonDate: dateStr,
-                scheduledStartAt: startAt,
-                scheduledEndAt: endAt,
-              })
-              .returning();
-            if (row) inserted.push(row);
+          const inserted = [];
+          if (plannedLessons.length > 0) {
+            let minStart = plannedLessons[0]!.startAt;
+            let maxEnd = plannedLessons[0]!.endAt;
+            for (const item of plannedLessons) {
+              if (item.startAt.getTime() < minStart.getTime()) {
+                minStart = item.startAt;
+              }
+              if (item.endAt.getTime() > maxEnd.getTime()) {
+                maxEnd = item.endAt;
+              }
+            }
+
+            await tx.execute(
+              sql`SELECT public.lock_group_lesson_batch(${currentGroup.id}::uuid, ${minStart.toISOString()}::timestamptz, ${maxEnd.toISOString()}::timestamptz)`,
+            );
+
+            for (const item of plannedLessons) {
+              const [row] = await tx
+                .insert(lessons)
+                .values({
+                  groupId: currentGroup.id,
+                  lessonDate: item.dateStr,
+                  scheduledStartAt: item.startAt,
+                  scheduledEndAt: item.endAt,
+                })
+                .returning();
+              if (row) inserted.push(row);
+            }
           }
 
           await writeAuditLog(tx, {
             actorUserId: actor.id,
             actorRole: actor.role,
-            actorBranchId: group.branchId,
+            actorBranchId: currentGroup.branchId,
             action: 'LESSONS_GENERATED',
             entityType: 'group',
-            entityId: group.id,
+            entityId: currentGroup.id,
             metadata: {
               fromDate: parsed.data.fromDate,
               toDate: parsed.data.toDate,
@@ -207,6 +258,10 @@ export async function registerLessonRoutes(app: FastifyInstance): Promise<void> 
 
           return inserted;
         });
+
+        if (createdLessons === null) {
+          return reply.code(404).send({ error: 'NOT_FOUND' });
+        }
 
         return reply.code(201).send({ items: createdLessons });
       } catch (err) {
@@ -304,7 +359,10 @@ export async function registerLessonRoutes(app: FastifyInstance): Promise<void> 
       const params = idParamSchema.safeParse(request.params);
       const parsed = updateLessonSchema.safeParse(request.body);
       if (!params.success || !parsed.success) {
-        return reply.code(400).send({ error: 'VALIDATION_ERROR' });
+        return reply.code(400).send({
+          error: 'VALIDATION_ERROR',
+          details: !parsed.success ? parsed.error.flatten() : undefined,
+        });
       }
 
       const actor = request.authUser!;
@@ -327,6 +385,10 @@ export async function registerLessonRoutes(app: FastifyInstance): Promise<void> 
 
       try {
         const result = await app.db.transaction(async (tx) => {
+          await tx.execute(
+            sql`SELECT pg_advisory_xact_lock(1003, hashtext(${found.lesson.groupId}::text))`,
+          );
+
           const [updated] = await tx
             .update(lessons)
             .set({
@@ -376,10 +438,22 @@ export async function registerLessonRoutes(app: FastifyInstance): Promise<void> 
       } catch (err) {
         const pgErr = getPgError(err);
         if (pgErr.code === '55000') {
-          return reply.code(409).send({ error: 'LESSON_LOCKED_OR_FINAL', message: pgErr.message });
+          return reply.code(409).send({
+            error: 'LESSON_LOCKED_OR_FINAL',
+            message: 'Dars holati yakuniy yoki tahrirlash muddati tugagan.',
+          });
         }
         if (pgErr.code === '23P01') {
-          return reply.code(409).send({ error: 'LESSON_OVERLAP', message: pgErr.message });
+          return reply.code(409).send({
+            error: 'LESSON_OVERLAP',
+            message: 'Yangi dars vaqti mavjud dars bilan ustma-ust tushmoqda.',
+          });
+        }
+        if (pgErr.code === '23514') {
+          return reply.code(400).send({
+            error: 'INVALID_REPLACEMENT_TIME',
+            message: 'Yangi dars boshlanish va tugash vaqti yoki sanasi noto‘g‘ri.',
+          });
         }
         throw err;
       }

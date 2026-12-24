@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, lte, or, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
@@ -35,7 +35,16 @@ const updateGroupSchema = z
     endTime: timeStringSchema.optional(),
     isActive: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (d) =>
+      d.name !== undefined ||
+      d.scheduleDays !== undefined ||
+      d.startTime !== undefined ||
+      d.endTime !== undefined ||
+      d.isActive !== undefined,
+    { message: 'Kamida bitta maydon yuborilishi kerak.' },
+  );
 
 const assignTeacherSchema = z
   .object({
@@ -226,7 +235,10 @@ export async function registerGroupRoutes(app: FastifyInstance): Promise<void> {
       const params = idParamSchema.safeParse(request.params);
       const parsed = updateGroupSchema.safeParse(request.body);
       if (!params.success || !parsed.success) {
-        return reply.code(400).send({ error: 'VALIDATION_ERROR' });
+        return reply.code(400).send({
+          error: 'VALIDATION_ERROR',
+          details: !parsed.success ? parsed.error.flatten() : undefined,
+        });
       }
 
       const actor = request.authUser!;
@@ -245,8 +257,28 @@ export async function registerGroupRoutes(app: FastifyInstance): Promise<void> {
 
       try {
         const result = await app.db.transaction(async (tx) => {
-          const nextStartTime = parsed.data.startTime ?? existing.startTime;
-          const nextEndTime = parsed.data.endTime ?? existing.endTime;
+          const isScheduleTimeUpdate =
+            parsed.data.startTime !== undefined || parsed.data.endTime !== undefined;
+
+          if (isScheduleTimeUpdate) {
+            await tx.execute(
+              sql`SELECT pg_advisory_xact_lock(1003, hashtext(${params.data.id}::text))`,
+            );
+          }
+
+          const currentRows = await tx
+            .select()
+            .from(groups)
+            .where(eq(groups.id, params.data.id))
+            .for('no key update')
+            .limit(1);
+          const current = currentRows[0];
+          if (!current) {
+            return null;
+          }
+
+          const nextStartTime = parsed.data.startTime ?? current.startTime;
+          const nextEndTime = parsed.data.endTime ?? current.endTime;
 
           const [group] = await tx
             .update(groups)
@@ -255,8 +287,8 @@ export async function registerGroupRoutes(app: FastifyInstance): Promise<void> {
               ...(parsed.data.scheduleDays !== undefined
                 ? { scheduleDays: parsed.data.scheduleDays }
                 : {}),
-              startTime: nextStartTime,
-              endTime: nextEndTime,
+              ...(parsed.data.startTime !== undefined ? { startTime: nextStartTime } : {}),
+              ...(parsed.data.endTime !== undefined ? { endTime: nextEndTime } : {}),
               ...(parsed.data.isActive !== undefined ? { isActive: parsed.data.isActive } : {}),
               updatedAt: new Date(),
             })
@@ -266,7 +298,7 @@ export async function registerGroupRoutes(app: FastifyInstance): Promise<void> {
           if (!group) throw new Error('Group update failed');
 
           let updatedFutureLessons = 0;
-          if (parsed.data.startTime !== undefined || parsed.data.endTime !== undefined) {
+          if (isScheduleTimeUpdate) {
             const now = new Date();
             const futureLessons = await tx
               .select()
@@ -277,20 +309,42 @@ export async function registerGroupRoutes(app: FastifyInstance): Promise<void> {
                   eq(lessons.status, 'SCHEDULED'),
                   gt(lessons.scheduledStartAt, now),
                 ),
+              )
+              .orderBy(asc(lessons.id));
+
+            if (futureLessons.length > 0) {
+              const plannedUpdates = futureLessons.map((lesson) => ({
+                id: lesson.id,
+                newStart: toTashkentTimestamp(lesson.lessonDate, nextStartTime),
+                newEnd: toTashkentTimestamp(lesson.lessonDate, nextEndTime),
+              }));
+
+              let minNewStart = plannedUpdates[0]!.newStart;
+              let maxNewEnd = plannedUpdates[0]!.newEnd;
+              for (const item of plannedUpdates) {
+                if (item.newStart.getTime() < minNewStart.getTime()) {
+                  minNewStart = item.newStart;
+                }
+                if (item.newEnd.getTime() > maxNewEnd.getTime()) {
+                  maxNewEnd = item.newEnd;
+                }
+              }
+
+              await tx.execute(
+                sql`SELECT public.lock_group_lesson_batch(${group.id}::uuid, ${minNewStart.toISOString()}::timestamptz, ${maxNewEnd.toISOString()}::timestamptz)`,
               );
 
-            for (const lesson of futureLessons) {
-              const newStart = toTashkentTimestamp(lesson.lessonDate, nextStartTime);
-              const newEnd = toTashkentTimestamp(lesson.lessonDate, nextEndTime);
-              await tx
-                .update(lessons)
-                .set({
-                  scheduledStartAt: newStart,
-                  scheduledEndAt: newEnd,
-                  updatedAt: now,
-                })
-                .where(eq(lessons.id, lesson.id));
-              updatedFutureLessons += 1;
+              for (const item of plannedUpdates) {
+                await tx
+                  .update(lessons)
+                  .set({
+                    scheduledStartAt: item.newStart,
+                    scheduledEndAt: item.newEnd,
+                    updatedAt: now,
+                  })
+                  .where(eq(lessons.id, item.id));
+                updatedFutureLessons += 1;
+              }
             }
           }
 
@@ -308,6 +362,10 @@ export async function registerGroupRoutes(app: FastifyInstance): Promise<void> {
 
           return { group, updatedFutureLessons };
         });
+
+        if (!result) {
+          return reply.code(404).send({ error: 'NOT_FOUND', message: 'Guruh topilmadi.' });
+        }
 
         return reply.send(result);
       } catch (err) {
@@ -334,7 +392,10 @@ export async function registerGroupRoutes(app: FastifyInstance): Promise<void> {
       const params = idParamSchema.safeParse(request.params);
       const parsed = assignTeacherSchema.safeParse(request.body);
       if (!params.success || !parsed.success) {
-        return reply.code(400).send({ error: 'VALIDATION_ERROR' });
+        return reply.code(400).send({
+          error: 'VALIDATION_ERROR',
+          details: !parsed.success ? parsed.error.flatten() : undefined,
+        });
       }
 
       const actor = request.authUser!;
@@ -446,7 +507,10 @@ export async function registerGroupRoutes(app: FastifyInstance): Promise<void> {
       const params = assignmentParamSchema.safeParse(request.params);
       const parsed = closeIntervalSchema.safeParse(request.body);
       if (!params.success || !parsed.success) {
-        return reply.code(400).send({ error: 'VALIDATION_ERROR' });
+        return reply.code(400).send({
+          error: 'VALIDATION_ERROR',
+          details: !parsed.success ? parsed.error.flatten() : undefined,
+        });
       }
 
       const actor = request.authUser!;
@@ -509,7 +573,10 @@ export async function registerGroupRoutes(app: FastifyInstance): Promise<void> {
       const params = idParamSchema.safeParse(request.params);
       const parsed = enrollStudentSchema.safeParse(request.body);
       if (!params.success || !parsed.success) {
-        return reply.code(400).send({ error: 'VALIDATION_ERROR' });
+        return reply.code(400).send({
+          error: 'VALIDATION_ERROR',
+          details: !parsed.success ? parsed.error.flatten() : undefined,
+        });
       }
 
       const actor = request.authUser!;
@@ -602,7 +669,10 @@ export async function registerGroupRoutes(app: FastifyInstance): Promise<void> {
       const params = membershipParamSchema.safeParse(request.params);
       const parsed = closeIntervalSchema.safeParse(request.body);
       if (!params.success || !parsed.success) {
-        return reply.code(400).send({ error: 'VALIDATION_ERROR' });
+        return reply.code(400).send({
+          error: 'VALIDATION_ERROR',
+          details: !parsed.success ? parsed.error.flatten() : undefined,
+        });
       }
 
       const actor = request.authUser!;
