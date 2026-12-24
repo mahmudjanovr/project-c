@@ -3522,4 +3522,969 @@ describe('EduCore Phase 1 — RBAC, TOP_MANAGER Parity, Teacher & Subject Branch
       }
     }
   });
+
+  it('Migration 0012 (Attendance DB Foundation): enforces boundaries, eligibility, lifecycle, immutability, grants, and concurrency', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const todayStartIso = `${tashkentDateOffset(0)}T00:00:00+05:00`;
+
+    const subjRes = await app.inject({
+      method: 'POST',
+      url: '/api/subjects',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { name: 'Migration 0012 Attendance Subject' },
+    });
+    expect(subjRes.statusCode).toBe(201);
+    const localSubjId = subjRes.json().subject.id as string;
+
+    const createGroupInA = async (name: string): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/groups',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          subjectId: localSubjId,
+          name,
+          scheduleDays: 'ODD',
+          startTime: '09:00',
+          endTime: '10:30',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().group.id as string;
+    };
+
+    const createTeacherInA = async (suffix: string): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/users',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          email: `m0012.t.${suffix}@educore.uz`,
+          fullName: `M0012 Teacher ${suffix}`,
+          password: randomPassword(),
+          role: 'TEACHER',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().user.id as string;
+    };
+
+    const createStudentInA = async (name: string): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/students',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: { fullName: name },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().student.id as string;
+    };
+
+    const openClient = async (): Promise<{ client: pg.Client; pid: number }> => {
+      const client = new pg.Client({
+        connectionString: pgCtx.appDatabaseUrl,
+        options: '-c timezone=Asia/Tashkent',
+      });
+      await client.connect();
+      const pidRes = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      return { client, pid: pidRes.rows[0]!.pid };
+    };
+
+    const waitForAdvisoryLockWait = async (
+      blockedPid: number,
+      classid: number,
+      timeoutMs = 3000,
+    ): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const res = await pgCtx.adminPool.query<{ waiting: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1
+               FROM pg_locks
+              WHERE pid = $1
+                AND locktype = 'advisory'
+                AND classid = $2
+                AND NOT granted
+           ) AS waiting`,
+          [blockedPid, classid],
+        );
+        if (res.rows[0]?.waiting) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const diag = await pgCtx.adminPool.query(
+        `SELECT pid, locktype, classid, objid, granted, mode FROM pg_locks WHERE pid = $1`,
+        [blockedPid],
+      );
+      throw new Error(
+        `Timed out waiting for pid ${blockedPid} to block on advisory lock classid=${classid}. Locks: ${JSON.stringify(diag.rows)}`,
+      );
+    };
+
+    const beginSafeTx = async (client: pg.Client, offsetSql: string): Promise<void> => {
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        await client.query('BEGIN');
+        const check = await client.query<{ ok: boolean }>(
+          `WITH c AS (SELECT (now() + $1::interval) AS t),
+           b AS (
+             SELECT t,
+                    (date_trunc('day', t AT TIME ZONE 'Asia/Tashkent') AT TIME ZONE 'Asia/Tashkent') AS ds,
+                    ((date_trunc('day', t AT TIME ZONE 'Asia/Tashkent') + INTERVAL '1 day') AT TIME ZONE 'Asia/Tashkent') AS nds
+               FROM c
+           )
+           SELECT (t >= ds + INTERVAL '2 minutes' AND t <= nds - INTERVAL '2 minutes') AS ok FROM b`,
+          [offsetSql],
+        );
+        if (check.rows[0]?.ok) return;
+        await client.query('ROLLBACK');
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error(`Could not obtain midnight-safe tx for offset ${offsetSql}`);
+    };
+
+    const localTeacherId = await createTeacherInA('main');
+    const sysAdminId = (
+      await pgCtx.appConn.pool.query<{ id: string }>(`SELECT id FROM users WHERE email = $1`, [
+        sysAdminEmail,
+      ])
+    ).rows[0]!.id;
+
+    // --- 1. Exact start & deadline boundaries (before-start, exact-start, before-deadline, exact-deadline, after-deadline) ---
+    {
+      const gId = await createGroupInA('M0012 Boundaries G');
+      const sId = await createStudentInA('M0012 Boundary Student');
+      await pgCtx.adminPool.query(`ALTER TABLE group_memberships DISABLE TRIGGER gm_enforce_rules`);
+      await pgCtx.adminPool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, now() - INTERVAL '5 days')`,
+        [branchAId, sId, gId, localSubjId],
+      );
+      await pgCtx.adminPool.query(`ALTER TABLE group_memberships ENABLE TRIGGER gm_enforce_rules`);
+
+      // 1a. Before start (now() < scheduled_start_at) -> REJECTED (23514)
+      {
+        const { client } = await openClient();
+        try {
+          await beginSafeTx(client, '+10 seconds');
+          const lId = (
+            await client.query<{ id: string }>(
+              `WITH b AS (SELECT (now() + INTERVAL '10 seconds') AS st, (now() + INTERVAL '1 minute') AS en)
+               INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+               SELECT $1, (st AT TIME ZONE 'Asia/Tashkent')::date, st, en FROM b RETURNING id`,
+              [gId],
+            )
+          ).rows[0]!.id;
+
+          await expect(
+            client.query(
+              `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+               VALUES ($1, $2, $3, $4, 'PRESENT', $5)`,
+              [lId, gId, branchAId, sId, localTeacherId],
+            ),
+          ).rejects.toMatchObject({
+            code: '23514',
+            message: expect.stringMatching(/before lesson start/i),
+          });
+          await client.query('ROLLBACK');
+        } finally {
+          await client.end();
+        }
+      }
+
+      // 1b. Exact start (now() === scheduled_start_at) -> PERMITTED
+      {
+        const { client } = await openClient();
+        try {
+          await beginSafeTx(client, '0 seconds');
+          const lId = (
+            await client.query<{ id: string }>(
+              `WITH b AS (SELECT now() AS st, (now() + INTERVAL '1 minute') AS en)
+               INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+               SELECT $1, (st AT TIME ZONE 'Asia/Tashkent')::date, st, en FROM b RETURNING id`,
+              [gId],
+            )
+          ).rows[0]!.id;
+
+          const ins = await client.query<{ status: string }>(
+            `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+             VALUES ($1, $2, $3, $4, 'PRESENT', $5) RETURNING status::text`,
+            [lId, gId, branchAId, sId, localTeacherId],
+          );
+          expect(ins.rows[0]?.status).toBe('PRESENT');
+          await client.query('ROLLBACK');
+        } finally {
+          await client.end();
+        }
+      }
+
+      // 1c. Before deadline (now() = scheduled_end_at + 24h - 1s) -> PERMITTED (INSERT + UPDATE)
+      {
+        const { client } = await openClient();
+        try {
+          await beginSafeTx(client, '-23 hours -59 minutes -59 seconds');
+          const lId = (
+            await client.query<{ id: string }>(
+              `WITH b AS (
+                 SELECT (now() - INTERVAL '23 hours 59 minutes 59 seconds') AS en
+               )
+               INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+               SELECT $1, (en AT TIME ZONE 'Asia/Tashkent')::date, en - INTERVAL '1 minute', en FROM b RETURNING id`,
+              [gId],
+            )
+          ).rows[0]!.id;
+
+          const attId = (
+            await client.query<{ id: string }>(
+              `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+               VALUES ($1, $2, $3, $4, 'LATE', $5) RETURNING id`,
+              [lId, gId, branchAId, sId, localTeacherId],
+            )
+          ).rows[0]!.id;
+
+          const upd = await client.query<{ status: string }>(
+            `UPDATE attendance SET status = 'EXCUSED', updated_at = now() WHERE id = $1 RETURNING status::text`,
+            [attId],
+          );
+          expect(upd.rows[0]?.status).toBe('EXCUSED');
+          await client.query('ROLLBACK');
+        } finally {
+          await client.end();
+        }
+      }
+
+      // 1d. Exact deadline (now() === scheduled_end_at + 24h) -> REJECTED (55000)
+      {
+        const { client } = await openClient();
+        try {
+          await beginSafeTx(client, '-24 hours');
+          const lId = (
+            await client.query<{ id: string }>(
+              `WITH b AS (SELECT (now() - INTERVAL '24 hours') AS en)
+               INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+               SELECT $1, (en AT TIME ZONE 'Asia/Tashkent')::date, en - INTERVAL '1 minute', en FROM b RETURNING id`,
+              [gId],
+            )
+          ).rows[0]!.id;
+
+          await expect(
+            client.query(
+              `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+               VALUES ($1, $2, $3, $4, 'PRESENT', $5)`,
+              [lId, gId, branchAId, sId, localTeacherId],
+            ),
+          ).rejects.toMatchObject({
+            code: '55000',
+            message: expect.stringMatching(/Attendance is locked at scheduled_end_at \+ 24 hours/i),
+          });
+          await client.query('ROLLBACK');
+        } finally {
+          await client.end();
+        }
+      }
+
+      // 1e. After deadline (now() = scheduled_end_at + 24h + 1s) -> REJECTED (55000)
+      {
+        const { client } = await openClient();
+        try {
+          await beginSafeTx(client, '-24 hours -1 second');
+          const lId = (
+            await client.query<{ id: string }>(
+              `WITH b AS (SELECT (now() - INTERVAL '24 hours 1 second') AS en)
+               INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+               SELECT $1, (en AT TIME ZONE 'Asia/Tashkent')::date, en - INTERVAL '1 minute', en FROM b RETURNING id`,
+              [gId],
+            )
+          ).rows[0]!.id;
+
+          await expect(
+            client.query(
+              `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+               VALUES ($1, $2, $3, $4, 'ABSENT', $5)`,
+              [lId, gId, branchAId, sId, localTeacherId],
+            ),
+          ).rejects.toMatchObject({
+            code: '55000',
+            message: expect.stringMatching(/Attendance is locked at scheduled_end_at \+ 24 hours/i),
+          });
+          await client.query('ROLLBACK');
+        } finally {
+          await client.end();
+        }
+      }
+    }
+
+    // --- 2. Membership overlap eligibility (partial overlap, closed after lesson, non-overlapping) ---
+    {
+      const gId = await createGroupInA('M0012 Eligibility G');
+      const sPartialId = await createStudentInA('M0012 Partial Overlap Student');
+      const sClosedAfterId = await createStudentInA('M0012 Closed After Student');
+      const sOutsideId = await createStudentInA('M0012 Outside Student');
+
+      const { client } = await openClient();
+      try {
+        await beginSafeTx(client, '-30 minutes');
+        // Lesson: [now() - 1 hour, now() - 30 minutes)
+        const lRow = (
+          await client.query<{ id: string; st: string; en: string }>(
+            `WITH b AS (SELECT (now() - INTERVAL '1 hour') AS st, (now() - INTERVAL '30 minutes') AS en)
+             INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+             SELECT $1, (en AT TIME ZONE 'Asia/Tashkent')::date, st, en FROM b
+             RETURNING id, scheduled_start_at::text AS st, scheduled_end_at::text AS en`,
+            [gId],
+          )
+        ).rows[0]!;
+
+        // Seed memberships via adminPool (historical timestamps for test setup)
+        await pgCtx.adminPool.query(`ALTER TABLE group_memberships DISABLE TRIGGER gm_enforce_rules`);
+        // sPartialId: joins mid-lesson [st + 15m, infinity) -> overlaps!
+        await pgCtx.adminPool.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, $5::timestamptz + INTERVAL '15 minutes')`,
+          [branchAId, sPartialId, gId, localSubjId, lRow.st],
+        );
+        // sClosedAfterId: enrolled before lesson, closed 5m after lesson ended -> overlaps!
+        await pgCtx.adminPool.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from, effective_to)
+           VALUES ($1, $2, $3, $4, $5::timestamptz - INTERVAL '1 day', $6::timestamptz + INTERVAL '5 minutes')`,
+          [branchAId, sClosedAfterId, gId, localSubjId, lRow.st, lRow.en],
+        );
+        // sOutsideId: membership ended at exact lesson start (adjacent [from, st) does NOT overlap [st, en))
+        await pgCtx.adminPool.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from, effective_to)
+           VALUES ($1, $2, $3, $4, $5::timestamptz - INTERVAL '1 day', $5::timestamptz)`,
+          [branchAId, sOutsideId, gId, localSubjId, lRow.st],
+        );
+        await pgCtx.adminPool.query(`ALTER TABLE group_memberships ENABLE TRIGGER gm_enforce_rules`);
+
+        // Both partial-overlap and closed-after-lesson students SUCCEED
+        const r1 = await client.query<{ status: string }>(
+          `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+           VALUES ($1, $2, $3, $4, 'PRESENT', $5) RETURNING status::text`,
+          [lRow.id, gId, branchAId, sPartialId, localTeacherId],
+        );
+        expect(r1.rows[0]?.status).toBe('PRESENT');
+
+        const r2 = await client.query<{ status: string }>(
+          `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+           VALUES ($1, $2, $3, $4, 'LATE', $5) RETURNING status::text`,
+          [lRow.id, gId, branchAId, sClosedAfterId, branchAdminAId],
+        );
+        expect(r2.rows[0]?.status).toBe('LATE');
+
+        // Adjacent non-overlapping student REJECTED (23514)
+        await client.query('SAVEPOINT sp_outside');
+        await expect(
+          client.query(
+            `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+             VALUES ($1, $2, $3, $4, 'ABSENT', $5)`,
+            [lRow.id, gId, branchAId, sOutsideId, localTeacherId],
+          ),
+        ).rejects.toMatchObject({
+          code: '23514',
+          message: expect.stringMatching(/STUDENT_NOT_ENROLLED_FOR_LESSON/i),
+        });
+        await client.query('ROLLBACK TO SAVEPOINT sp_outside');
+
+        await client.query('ROLLBACK');
+      } finally {
+        await client.end();
+      }
+    }
+
+    // --- 3. Duplicate rejection, lifecycle rules (CANCELLED vs RESCHEDULED), immutability, DELETE, integrity ---
+    {
+      const g1Id = await createGroupInA('M0012 Lifecycle G1');
+      const g2Id = await createGroupInA('M0012 Lifecycle G2');
+      const sId = await createStudentInA('M0012 Lifecycle Student');
+
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [branchAId, sId, g1Id, localSubjId, todayStartIso],
+      );
+
+      // Active lesson started 1 minute ago
+      const lActiveId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `WITH b AS (SELECT (now() - INTERVAL '1 minute') AS st, (now() + INTERVAL '59 minutes') AS en)
+           INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           SELECT $1, (st AT TIME ZONE 'Asia/Tashkent')::date, st, en FROM b RETURNING id`,
+          [g1Id],
+        )
+      ).rows[0]!.id;
+
+      // Cancelled lesson (no attendance)
+      const lCancelledId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `WITH b AS (SELECT (now() - INTERVAL '2 hours') AS st, (now() - INTERVAL '1 hour') AS en)
+           INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           SELECT $1, (st AT TIME ZONE 'Asia/Tashkent')::date, st, en FROM b RETURNING id`,
+          [g1Id],
+        )
+      ).rows[0]!.id;
+      await pgCtx.appConn.pool.query(`UPDATE lessons SET status = 'CANCELLED' WHERE id = $1`, [
+        lCancelledId,
+      ]);
+
+      // CANCELLED lesson rejects attendance
+      await expect(
+        pgCtx.appConn.pool.query(
+          `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+           VALUES ($1, $2, $3, $4, 'PRESENT', $5)`,
+          [lCancelledId, g1Id, branchAId, sId, localTeacherId],
+        ),
+      ).rejects.toMatchObject({
+        code: '23514',
+        message: expect.stringMatching(/CANCELLED lesson/i),
+      });
+
+      // Branch/group/lesson/marker integrity checks (caught immediately by BEFORE INSERT trigger; FKs provide declarative defense-in-depth)
+      await expect(
+        pgCtx.appConn.pool.query(
+          `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+           VALUES ($1, $2, $3, $4, 'PRESENT', $5)`,
+          [lActiveId, g1Id, branchBId, sId, localTeacherId],
+        ),
+      ).rejects.toMatchObject({
+        code: '23514',
+        message: expect.stringMatching(/STUDENT_NOT_ENROLLED_FOR_LESSON/i),
+      });
+
+      await expect(
+        pgCtx.appConn.pool.query(
+          `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+           VALUES ($1, $2, $3, $4, 'PRESENT', $5)`,
+          [lActiveId, g2Id, branchAId, sId, localTeacherId],
+        ),
+      ).rejects.toMatchObject({
+        code: '23514',
+        message: expect.stringMatching(/ATTENDANCE_LESSON_GROUP_MISMATCH/i),
+      });
+
+      // SYSTEM_ADMIN and cross-branch TEACHER cannot mark attendance
+      await expect(
+        pgCtx.appConn.pool.query(
+          `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+           VALUES ($1, $2, $3, $4, 'PRESENT', $5)`,
+          [lActiveId, g1Id, branchAId, sId, sysAdminId],
+        ),
+      ).rejects.toMatchObject({ code: '23514' });
+
+      await expect(
+        pgCtx.appConn.pool.query(
+          `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+           VALUES ($1, $2, $3, $4, 'PRESENT', $5)`,
+          [lActiveId, g1Id, branchAId, sId, teacherBId],
+        ),
+      ).rejects.toMatchObject({
+        code: '23514',
+        message: expect.stringMatching(/CROSS_BRANCH_ATTENDANCE_MARKER/i),
+      });
+
+      // Valid attendance insert succeeds
+      const attId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+           VALUES ($1, $2, $3, $4, 'PRESENT', $5) RETURNING id`,
+          [lActiveId, g1Id, branchAId, sId, localTeacherId],
+        )
+      ).rows[0]!.id;
+
+      // Duplicate (lesson_id, student_id) rejected (23505)
+      await expect(
+        pgCtx.appConn.pool.query(
+          `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+           VALUES ($1, $2, $3, $4, 'LATE', $5)`,
+          [lActiveId, g1Id, branchAId, sId, localTeacherId],
+        ),
+      ).rejects.toMatchObject({ code: '23505', constraint: 'attendance_lesson_student_unique' });
+
+      // Immutable provenance fields cannot be updated (55000)
+      await expect(
+        pgCtx.appConn.pool.query(`UPDATE attendance SET student_id = $1 WHERE id = $2`, [
+          crypto.randomUUID(),
+          attId,
+        ]),
+      ).rejects.toMatchObject({ code: '55000' });
+
+      // DELETE denied for educore_app (42501) and blocked for adminPool by trigger (55000)
+      await expect(
+        pgCtx.appConn.pool.query(`DELETE FROM attendance WHERE id = $1`, [attId]),
+      ).rejects.toMatchObject({ code: '42501' });
+
+      await expect(
+        pgCtx.adminPool.query(`DELETE FROM attendance WHERE id = $1`, [attId]),
+      ).rejects.toMatchObject({
+        code: '55000',
+        message: expect.stringMatching(/DELETE is prohibited on attendance/i),
+      });
+
+      // Lesson WITH attendance CANNOT transition to CANCELLED (55000)
+      await expect(
+        pgCtx.appConn.pool.query(`UPDATE lessons SET status = 'CANCELLED' WHERE id = $1`, [
+          lActiveId,
+        ]),
+      ).rejects.toMatchObject({
+        code: '55000',
+        message: expect.stringMatching(/Cannot cancel a lesson that already has attendance/i),
+      });
+
+      // Lesson WITH attendance CAN transition to RESCHEDULED + linked replacement, preserving old attendance
+      await pgCtx.appConn.pool.query(`UPDATE lessons SET status = 'RESCHEDULED' WHERE id = $1`, [
+        lActiveId,
+      ]);
+      const repLessonId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `WITH b AS (SELECT (now() - INTERVAL '30 seconds') AS st, (now() + INTERVAL '59 minutes') AS en)
+           INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at, rescheduled_from_lesson_id)
+           SELECT $1, (st AT TIME ZONE 'Asia/Tashkent')::date, st, en, $2 FROM b RETURNING id`,
+          [g1Id, lActiveId],
+        )
+      ).rows[0]!.id;
+
+      // Old attendance remains intact and linked to original RESCHEDULED lesson
+      const oldAtt = await pgCtx.appConn.pool.query<{ lesson_id: string; status: string }>(
+        `SELECT lesson_id, status::text FROM attendance WHERE id = $1`,
+        [attId],
+      );
+      expect(oldAtt.rows[0]).toEqual({ lesson_id: lActiveId, status: 'PRESENT' });
+
+      // RESCHEDULED lesson rejects updates to existing attendance
+      await expect(
+        pgCtx.appConn.pool.query(`UPDATE attendance SET status = 'ABSENT' WHERE id = $1`, [attId]),
+      ).rejects.toMatchObject({
+        code: '23514',
+        message: expect.stringMatching(/RESCHEDULED lesson/i),
+      });
+
+      // Replacement lesson receives its own independent attendance record
+      const repAtt = await pgCtx.appConn.pool.query<{ lesson_id: string; status: string }>(
+        `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+         VALUES ($1, $2, $3, $4, 'LATE', $5) RETURNING lesson_id, status::text`,
+        [repLessonId, g1Id, branchAId, sId, localTeacherId],
+      );
+      expect(repAtt.rows[0]).toEqual({ lesson_id: repLessonId, status: 'LATE' });
+    }
+
+    // --- 4. Concurrency: Attendance INSERT vs Lesson CANCELLED / RESCHEDULED & GM INSERT (pg_locks on 1003) ---
+    {
+      const gId = await createGroupInA('M0012 Concurrency G');
+      const sId = await createStudentInA('M0012 Concurrency Student');
+      await pgCtx.appConn.pool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [branchAId, sId, gId, localSubjId, todayStartIso],
+      );
+
+      // 4a. Attendance INSERT wins 1003 -> concurrent CANCELLED blocks on 1003, then fails with 55000
+      const lRace1Id = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `WITH b AS (SELECT (now() - INTERVAL '5 minutes') AS st, (now() + INTERVAL '55 minutes') AS en)
+           INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           SELECT $1, (st AT TIME ZONE 'Asia/Tashkent')::date, st, en FROM b RETURNING id`,
+          [gId],
+        )
+      ).rows[0]!.id;
+
+      {
+        const { client: t1 } = await openClient();
+        const { client: t2, pid: t2Pid } = await openClient();
+        try {
+          await t1.query('BEGIN');
+          await t1.query(
+            `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+             VALUES ($1, $2, $3, $4, 'PRESENT', $5)`,
+            [lRace1Id, gId, branchAId, sId, localTeacherId],
+          );
+
+          await t2.query('BEGIN');
+          const cancelPromise = t2.query(`UPDATE lessons SET status = 'CANCELLED' WHERE id = $1`, [
+            lRace1Id,
+          ]);
+
+          await waitForAdvisoryLockWait(t2Pid, 1003);
+          await t1.query('COMMIT');
+
+          await expect(cancelPromise).rejects.toMatchObject({
+            code: '55000',
+            message: expect.stringMatching(/Cannot cancel a lesson that already has attendance/i),
+          });
+          await t2.query('ROLLBACK');
+
+          // Post-commit state assertion: lesson remains SCHEDULED and attendance row is persisted
+          const st1 = await pgCtx.appConn.pool.query<{ status: string; cnt: string }>(
+            `SELECT l.status::text AS status,
+                    (SELECT count(*)::text FROM attendance WHERE lesson_id = l.id) AS cnt
+               FROM lessons l WHERE l.id = $1`,
+            [lRace1Id],
+          );
+          expect(st1.rows[0]).toEqual({ status: 'SCHEDULED', cnt: '1' });
+        } finally {
+          await t1.end();
+          await t2.end();
+        }
+      }
+
+      // 4b. CANCELLED wins 1003 -> concurrent Attendance INSERT blocks on 1003, then fails with 23514
+      const lRace2Id = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `WITH b AS (SELECT (now() - INTERVAL '3 hours') AS st, (now() - INTERVAL '2 hours') AS en)
+           INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           SELECT $1, (st AT TIME ZONE 'Asia/Tashkent')::date, st, en FROM b RETURNING id`,
+          [gId],
+        )
+      ).rows[0]!.id;
+
+      {
+        const { client: t1 } = await openClient();
+        const { client: t2, pid: t2Pid } = await openClient();
+        try {
+          await t1.query('BEGIN');
+          await t1.query(`UPDATE lessons SET status = 'CANCELLED' WHERE id = $1`, [lRace2Id]);
+
+          await t2.query('BEGIN');
+          const attPromise = t2.query(
+            `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+             VALUES ($1, $2, $3, $4, 'PRESENT', $5)`,
+            [lRace2Id, gId, branchAId, sId, localTeacherId],
+          );
+
+          await waitForAdvisoryLockWait(t2Pid, 1003);
+          await t1.query('COMMIT');
+
+          await expect(attPromise).rejects.toMatchObject({
+            code: '23514',
+            message: expect.stringMatching(/CANCELLED lesson/i),
+          });
+          await t2.query('ROLLBACK');
+
+          // Post-commit state assertion: lesson is CANCELLED with zero attendance rows
+          const st2 = await pgCtx.appConn.pool.query<{ status: string; cnt: string }>(
+            `SELECT l.status::text AS status,
+                    (SELECT count(*)::text FROM attendance WHERE lesson_id = l.id) AS cnt
+               FROM lessons l WHERE l.id = $1`,
+            [lRace2Id],
+          );
+          expect(st2.rows[0]).toEqual({ status: 'CANCELLED', cnt: '0' });
+        } finally {
+          await t1.end();
+          await t2.end();
+        }
+      }
+
+      // 4c. RESCHEDULED wins 1003 -> concurrent Attendance INSERT blocks on 1003, then fails with 23514
+      const lRace3Id = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `WITH b AS (SELECT (now() - INTERVAL '4 hours') AS st, (now() - INTERVAL '3 hours') AS en)
+           INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           SELECT $1, (st AT TIME ZONE 'Asia/Tashkent')::date, st, en FROM b RETURNING id`,
+          [gId],
+        )
+      ).rows[0]!.id;
+
+      {
+        const { client: t1 } = await openClient();
+        const { client: t2, pid: t2Pid } = await openClient();
+        try {
+          await t1.query('BEGIN');
+          await t1.query(`UPDATE lessons SET status = 'RESCHEDULED' WHERE id = $1`, [lRace3Id]);
+
+          await t2.query('BEGIN');
+          const attPromise = t2.query(
+            `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+             VALUES ($1, $2, $3, $4, 'PRESENT', $5)`,
+            [lRace3Id, gId, branchAId, sId, localTeacherId],
+          );
+
+          await waitForAdvisoryLockWait(t2Pid, 1003);
+          await t1.query('COMMIT');
+
+          await expect(attPromise).rejects.toMatchObject({
+            code: '23514',
+            message: expect.stringMatching(/RESCHEDULED lesson/i),
+          });
+          await t2.query('ROLLBACK');
+
+          // Post-commit state assertion: lesson is RESCHEDULED with zero attendance rows
+          const st3 = await pgCtx.appConn.pool.query<{ status: string; cnt: string }>(
+            `SELECT l.status::text AS status,
+                    (SELECT count(*)::text FROM attendance WHERE lesson_id = l.id) AS cnt
+               FROM lessons l WHERE l.id = $1`,
+            [lRace3Id],
+          );
+          expect(st3.rows[0]).toEqual({ status: 'RESCHEDULED', cnt: '0' });
+        } finally {
+          await t1.end();
+          await t2.end();
+        }
+      }
+
+      // 4c-reverse (Test C): Attendance INSERT wins 1003 -> RESCHEDULED waits on 1003, then succeeds preserving attendance
+      const lRaceReschedId = (
+        await pgCtx.appConn.pool.query<{ id: string }>(
+          `WITH b AS (SELECT (now() - INTERVAL '5 hours') AS st, (now() - INTERVAL '4 hours') AS en)
+           INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           SELECT $1, (st AT TIME ZONE 'Asia/Tashkent')::date, st, en FROM b RETURNING id`,
+          [gId],
+        )
+      ).rows[0]!.id;
+
+      {
+        const { client: t1 } = await openClient();
+        const { client: t2, pid: t2Pid } = await openClient();
+        try {
+          await t1.query('BEGIN');
+          const attId = (
+            await t1.query<{ id: string }>(
+              `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+               VALUES ($1, $2, $3, $4, 'PRESENT', $5) RETURNING id`,
+              [lRaceReschedId, gId, branchAId, sId, localTeacherId],
+            )
+          ).rows[0]!.id;
+
+          await t2.query('BEGIN');
+          const reschedPromise = t2.query(
+            `UPDATE lessons SET status = 'RESCHEDULED' WHERE id = $1`,
+            [lRaceReschedId],
+          );
+
+          await waitForAdvisoryLockWait(t2Pid, 1003);
+          await t1.query('COMMIT');
+
+          await reschedPromise;
+          await t2.query('COMMIT');
+
+          const stResched = await pgCtx.appConn.pool.query<{
+            lesson_status: string;
+            att_lesson_id: string;
+            att_status: string;
+          }>(
+            `SELECT l.status::text AS lesson_status,
+                    a.lesson_id AS att_lesson_id,
+                    a.status::text AS att_status
+               FROM lessons l
+               JOIN attendance a ON a.lesson_id = l.id
+              WHERE l.id = $1 AND a.id = $2`,
+            [lRaceReschedId, attId],
+          );
+          expect(stResched.rows[0]).toEqual({
+            lesson_status: 'RESCHEDULED',
+            att_lesson_id: lRaceReschedId,
+            att_status: 'PRESENT',
+          });
+        } finally {
+          await t1.end();
+          await t2.end();
+        }
+      }
+
+      // Helper for row-lock wait verification in pg_locks
+      const waitForRowLockWait = async (blockedPid: number, timeoutMs = 3000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const res = await pgCtx.adminPool.query<{ waiting: boolean }>(
+            `SELECT EXISTS (
+               SELECT 1
+                 FROM pg_locks
+                WHERE pid = $1
+                  AND NOT granted
+                  AND locktype IN ('tuple', 'transactionid')
+             ) AS waiting`,
+            [blockedPid],
+          );
+          if (res.rows[0]?.waiting) return;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const diag = await pgCtx.adminPool.query(
+          `SELECT pid, locktype, classid, granted, mode FROM pg_locks WHERE pid = $1`,
+          [blockedPid],
+        );
+        throw new Error(
+          `Timed out waiting for pid ${blockedPid} to block on row lock. Locks: ${JSON.stringify(diag.rows)}`,
+        );
+      };
+
+      // 4e (Test A): Membership close at exact lesson.scheduled_start_at vs Attendance INSERT (FOR SHARE + EvalPlanQual)
+      {
+        const gCloseAId = await createGroupInA('M0012 Close Race G-A');
+        const sCloseRaceId = await createStudentInA('M0012 Close Race Student A');
+        const memId = (
+          await pgCtx.appConn.pool.query<{ id: string }>(
+            `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+             VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+            [branchAId, sCloseRaceId, gCloseAId, localSubjId, todayStartIso],
+          )
+        ).rows[0]!.id;
+
+        const { client: t1 } = await openClient();
+        const { client: t2, pid: t2Pid } = await openClient();
+        try {
+          // Tx1 starts slightly before lesson start so closing effective_to = lesson.scheduled_start_at is valid
+          await t1.query('BEGIN');
+          const startRow = await t1.query<{ st: string }>(
+            `SELECT (now() + INTERVAL '200 milliseconds')::text AS st`,
+          );
+          const targetStartIso = startRow.rows[0]!.st;
+
+          // Seed lesson starting at targetStartIso (visible to both transactions)
+          const lCloseRaceId = (
+            await pgCtx.appConn.pool.query<{ id: string }>(
+              `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+               VALUES (
+                 $1,
+                 ($2::timestamptz AT TIME ZONE 'Asia/Tashkent')::date,
+                 $2::timestamptz,
+                 $2::timestamptz + INTERVAL '10 minutes'
+               ) RETURNING id`,
+              [gCloseAId, targetStartIso],
+            )
+          ).rows[0]!.id;
+
+          // Tx1 closes membership at exact lesson.scheduled_start_at and holds row lock open
+          await t1.query(
+            `UPDATE group_memberships SET effective_to = $1::timestamptz WHERE id = $2`,
+            [targetStartIso, memId],
+          );
+
+          // Deterministically wait until PostgreSQL clock_timestamp() reaches targetStartIso
+          const clockDeadline = Date.now() + 3000;
+          while (Date.now() < clockDeadline) {
+            const reached = await pgCtx.adminPool.query<{ ok: boolean }>(
+              `SELECT (clock_timestamp() >= $1::timestamptz) AS ok`,
+              [targetStartIso],
+            );
+            if (reached.rows[0]?.ok) break;
+            await new Promise((r) => setTimeout(r, 15));
+          }
+
+          // Tx2 attempts attendance INSERT -> must block on membership row lock (FOR SHARE)
+          await t2.query('BEGIN');
+          const attPromise = t2.query(
+            `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+             VALUES ($1, $2, $3, $4, 'PRESENT', $5)`,
+            [lCloseRaceId, gCloseAId, branchAId, sCloseRaceId, localTeacherId],
+          );
+
+          await waitForRowLockWait(t2Pid);
+          await t1.query('COMMIT');
+
+          // EvalPlanQual re-evaluates overlap against committed [from, targetStart) -> rejects with 23514
+          await expect(attPromise).rejects.toMatchObject({
+            code: '23514',
+            message: expect.stringMatching(/STUDENT_NOT_ENROLLED_FOR_LESSON/i),
+          });
+          await t2.query('ROLLBACK');
+
+          // Post-commit state: zero attendance rows committed
+          const attCount = await pgCtx.appConn.pool.query<{ cnt: string }>(
+            `SELECT count(*)::text AS cnt FROM attendance WHERE lesson_id = $1`,
+            [lCloseRaceId],
+          );
+          expect(attCount.rows[0]?.cnt).toBe('0');
+        } finally {
+          await t1.end();
+          await t2.end();
+        }
+      }
+
+      // 4f (Test B): Reverse ordering — Attendance INSERT holds FOR SHARE, Membership close at lesson start blocks
+      {
+        const gCloseBId = await createGroupInA('M0012 Close Race G-B');
+        const sCloseRaceBId = await createStudentInA('M0012 Close Race Student B');
+        const memBId = (
+          await pgCtx.appConn.pool.query<{ id: string }>(
+            `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+             VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+            [branchAId, sCloseRaceBId, gCloseBId, localSubjId, todayStartIso],
+          )
+        ).rows[0]!.id;
+
+        const lRowB = (
+          await pgCtx.appConn.pool.query<{ id: string; st: string }>(
+            `WITH b AS (SELECT (now() - INTERVAL '6 hours') AS st, (now() - INTERVAL '5 hours') AS en)
+             INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+             SELECT $1, (st AT TIME ZONE 'Asia/Tashkent')::date, st, en FROM b
+             RETURNING id, scheduled_start_at::text AS st`,
+            [gCloseBId],
+          )
+        ).rows[0]!;
+
+        const { client: t1 } = await openClient();
+        const { client: t2, pid: t2Pid } = await openClient();
+        try {
+          // Tx1 inserts attendance (holds 1003(G), 1002(S), and FOR SHARE on group_memberships row)
+          await t1.query('BEGIN');
+          await t1.query(
+            `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+             VALUES ($1, $2, $3, $4, 'PRESENT', $5)`,
+            [lRowB.id, gCloseBId, branchAId, sCloseRaceBId, localTeacherId],
+          );
+
+          // Tx2 attempts to close membership at lesson.scheduled_start_at -> blocks on FOR SHARE row lock
+          await t2.query('BEGIN');
+          const closePromise = t2.query(
+            `UPDATE group_memberships SET effective_to = $1::timestamptz WHERE id = $2`,
+            [lRowB.st, memBId],
+          );
+
+          await waitForRowLockWait(t2Pid);
+          await t1.query('COMMIT');
+
+          // After Tx1 commits, Tx2 unblocks and fails in enforce_gm_rules() (effective_to < now())
+          await expect(closePromise).rejects.toMatchObject({
+            code: '23514',
+            message: expect.stringMatching(/effective_to cannot be in the past/i),
+          });
+          await t2.query('ROLLBACK');
+
+          // Post-commit state: attendance is committed and membership remains open
+          const finalState = await pgCtx.appConn.pool.query<{
+            att_cnt: string;
+            effective_to: string | null;
+          }>(
+            `SELECT (SELECT count(*)::text FROM attendance WHERE lesson_id = $1 AND student_id = $2) AS att_cnt,
+                    gm.effective_to::text AS effective_to
+               FROM group_memberships gm
+              WHERE gm.id = $3`,
+            [lRowB.id, sCloseRaceBId, memBId],
+          );
+          expect(finalState.rows[0]).toEqual({ att_cnt: '1', effective_to: null });
+        } finally {
+          await t1.end();
+          await t2.end();
+        }
+      }
+
+      // 4d. GM INSERT (same group/student) vs Attendance INSERT serializes cleanly on 1003 -> 1002 (no 40P01)
+      const sLateJoinId = await createStudentInA('M0012 Late Join Race Student');
+      {
+        const { client: t1 } = await openClient();
+        const { client: t2, pid: t2Pid } = await openClient();
+        try {
+          await t1.query('BEGIN');
+          await t1.query(
+            `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+             VALUES ($1, $2, $3, $4, $5)`,
+            [branchAId, sLateJoinId, gId, localSubjId, todayStartIso],
+          );
+
+          await t2.query('BEGIN');
+          const attPromise = t2.query(
+            `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+             VALUES ($1, $2, $3, $4, 'PRESENT', $5) RETURNING id`,
+            [lRace1Id, gId, branchAId, sLateJoinId, localTeacherId],
+          );
+
+          await waitForAdvisoryLockWait(t2Pid, 1003);
+          await t1.query('COMMIT');
+
+          const res = await attPromise;
+          expect(res.rowCount).toBe(1);
+          await t2.query('COMMIT');
+        } finally {
+          await t1.end();
+          await t2.end();
+        }
+      }
+    }
+  });
 });

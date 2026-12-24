@@ -66,7 +66,7 @@ export async function applyMigrations(
         GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE sessions TO ${escapedRole};
       `);
 
-      // Grant Slice 2 tables if present (no DELETE or TRUNCATE)
+      // Grant Slice 2+ operational tables if present (no DELETE or TRUNCATE)
       const slice2Tables = [
         'subjects',
         'groups',
@@ -74,6 +74,7 @@ export async function applyMigrations(
         'group_teacher_assignments',
         'group_memberships',
         'lessons',
+        'attendance',
       ];
       for (const tbl of slice2Tables) {
         const exists = await client.query<{ exists: boolean }>(

@@ -1211,7 +1211,7 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
   it('Migration 0011 upgrade: aligns enforce_lesson_rules deadline to scheduled_end_at + 24 hours cleanly from 0010', async () => {
     await withTempPgAtMigration('0010_phase1_lock_batch_privileges.sql', async ({ adminPool, adminDatabaseUrl }) => {
       const applied = await applyMigrations(adminDatabaseUrl);
-      expect(applied).toEqual(['0011_phase1_lesson_deadline_alignment.sql']);
+      expect(applied).toContain('0011_phase1_lesson_deadline_alignment.sql');
 
       const fnRes = await adminPool.query<{ prosrc: string }>(
         `SELECT prosrc FROM pg_proc WHERE proname = 'enforce_lesson_rules'`,
@@ -1231,6 +1231,111 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
       expect(trigRes.rows.length).toBe(1);
       expect(trigRes.rows[0]!.tgenabled).toBe('O');
       expect(trigRes.rows[0]!.tgdef).toMatch(/BEFORE INSERT OR UPDATE ON public\.lessons/i);
+    });
+  });
+
+  it('Migration 0012 upgrade: creates attendance enum, constraints, indexes, triggers, and least-privilege educore_app grants from 0011', async () => {
+    await withTempPgAtMigration('0011_phase1_lesson_deadline_alignment.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      const appRole = 'educore_app';
+      await adminPool.query(
+        `CREATE ROLE "${appRole}" LOGIN PASSWORD 'TempUpgradePass123!' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`,
+      );
+
+      const applied = await applyMigrations(adminDatabaseUrl, appRole);
+      expect(applied).toEqual(['0012_phase1_attendance.sql']);
+
+      // 1. Enum values
+      const enumRes = await adminPool.query<{ enumlabel: string }>(
+        `SELECT e.enumlabel
+           FROM pg_enum e
+           JOIN pg_type t ON t.oid = e.enumtypid
+          WHERE t.typname = 'attendance_status'
+          ORDER BY e.enumsortorder`,
+      );
+      expect(enumRes.rows.map((r) => r.enumlabel)).toEqual([
+        'PRESENT',
+        'ABSENT',
+        'LATE',
+        'EXCUSED',
+      ]);
+
+      // 2. Constraints on attendance and lessons
+      const conRes = await adminPool.query<{ conname: string; convalidated: boolean }>(
+        `SELECT conname, convalidated
+           FROM pg_constraint
+          WHERE conname IN (
+            'lessons_group_id_unique',
+            'attendance_lesson_student_unique',
+            'attendance_group_branch_fk',
+            'attendance_lesson_group_fk'
+          )
+          ORDER BY conname`,
+      );
+      expect(conRes.rows).toEqual([
+        { conname: 'attendance_group_branch_fk', convalidated: true },
+        { conname: 'attendance_lesson_group_fk', convalidated: true },
+        { conname: 'attendance_lesson_student_unique', convalidated: true },
+        { conname: 'lessons_group_id_unique', convalidated: true },
+      ]);
+
+      // 3. Indexes
+      const idxRes = await adminPool.query<{ indexname: string }>(
+        `SELECT indexname
+           FROM pg_indexes
+          WHERE schemaname = 'public'
+            AND tablename = 'attendance'
+            AND indexname IN (
+              'idx_attendance_lesson_id',
+              'idx_attendance_student_group',
+              'idx_attendance_branch_id'
+            )
+          ORDER BY indexname`,
+      );
+      expect(idxRes.rows.map((r) => r.indexname)).toEqual([
+        'idx_attendance_branch_id',
+        'idx_attendance_lesson_id',
+        'idx_attendance_student_group',
+      ]);
+
+      // 4. Triggers enabled
+      const trigRes = await adminPool.query<{ tgname: string; tgenabled: string }>(
+        `SELECT tgname, tgenabled
+           FROM pg_trigger
+          WHERE tgrelid = 'attendance'::regclass
+            AND NOT tgisinternal
+          ORDER BY tgname`,
+      );
+      expect(trigRes.rows).toEqual([
+        { tgname: 'attendance_enforce_rules', tgenabled: 'O' },
+        { tgname: 'attendance_no_delete', tgenabled: 'O' },
+      ]);
+
+      // 5. Least-privilege grants for educore_app: SELECT, INSERT, UPDATE only (NO DELETE, TRUNCATE, or PUBLIC SELECT)
+      const privRes = await adminPool.query<{
+        public_select: boolean;
+        can_select: boolean;
+        can_insert: boolean;
+        can_update: boolean;
+        can_delete: boolean;
+        can_truncate: boolean;
+      }>(
+        `SELECT
+           has_table_privilege('public', 'public.attendance', 'SELECT') AS public_select,
+           has_table_privilege($1, 'public.attendance', 'SELECT') AS can_select,
+           has_table_privilege($1, 'public.attendance', 'INSERT') AS can_insert,
+           has_table_privilege($1, 'public.attendance', 'UPDATE') AS can_update,
+           has_table_privilege($1, 'public.attendance', 'DELETE') AS can_delete,
+           has_table_privilege($1, 'public.attendance', 'TRUNCATE') AS can_truncate`,
+        [appRole],
+      );
+      expect(privRes.rows[0]).toEqual({
+        public_select: false,
+        can_select: true,
+        can_insert: true,
+        can_update: true,
+        can_delete: false,
+        can_truncate: false,
+      });
     });
   });
 
