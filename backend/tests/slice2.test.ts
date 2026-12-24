@@ -461,8 +461,8 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
       appPool.query(`UPDATE groups SET subject_id = $1 WHERE id = $2`, [englishSubjectId, groupA1Id]),
     ).rejects.toMatchObject({ code: '55000' });
 
-    // 5. Lesson lock deadline (end of lesson_date + 1) & terminal status rules as educore_app
-    // Seed a locked past lesson (today - 2 days) using adminPool (test setup only!)
+    // 5. Lesson lock deadline (scheduled_end_at + 24 hours) & terminal status rules as educore_app
+    // Seed a locked past lesson (today - 2 days, > 24h after scheduled_end_at) using adminPool (test setup only!)
     const lockedDate = tashkentDateOffset(-2);
     const lockedLessonRes = await pgCtx.adminPool.query<{ id: string }>(
       `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
@@ -475,14 +475,14 @@ describe('EduCore Slice 2 — Academics, Schedules, Direct-SQL Invariants & Conc
       appPool.query(`UPDATE lessons SET status = 'COMPLETED' WHERE id = $1`, [lockedLessonId]),
     ).rejects.toMatchObject({ code: '55000' });
 
-    // Seed a yesterday lesson (today - 1 day): still editable!
-    const yesterdayDate = tashkentDateOffset(-1);
-    const yesterdayLessonRes = await pgCtx.adminPool.query<{ id: string }>(
+    // Seed a lesson within the 24-hour post-end window (today): still editable!
+    const editableDate = tashkentDateOffset(0);
+    const editableLessonRes = await pgCtx.adminPool.query<{ id: string }>(
       `INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
        VALUES ($1, $2, $3, $4) RETURNING id`,
-      [groupA1Id, yesterdayDate, `${yesterdayDate}T09:00:00+05:00`, `${yesterdayDate}T10:30:00+05:00`],
+      [groupA1Id, editableDate, `${editableDate}T09:00:00+05:00`, `${editableDate}T10:30:00+05:00`],
     );
-    const yesterdayLessonId = yesterdayLessonRes.rows[0]!.id;
+    const yesterdayLessonId = editableLessonRes.rows[0]!.id;
 
     // Lesson date and group_id are immutable
     await expect(

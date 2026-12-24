@@ -3212,4 +3212,314 @@ describe('EduCore Phase 1 — RBAC, TOP_MANAGER Parity, Teacher & Subject Branch
     expect(finalizedRes.json().error).toBe('LESSON_LOCKED_OR_FINAL');
     expect(String(finalizedRes.json().message)).not.toMatch(/Lesson status RESCHEDULED is final/i);
   });
+
+  it('Migration 0011: enforces exact scheduled_end_at + 24 hours lesson lock deadline (before, at, after, same-date differentiation, and preserved invariants)', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+
+    const subjRes = await app.inject({
+      method: 'POST',
+      url: '/api/subjects',
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: { name: 'Migration 0011 Deadline Subject' },
+    });
+    expect(subjRes.statusCode).toBe(201);
+    const localSubjId = subjRes.json().subject.id as string;
+
+    const createGroupInA = async (name: string): Promise<string> => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/groups',
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          subjectId: localSubjId,
+          name,
+          scheduleDays: 'ODD',
+          startTime: '09:00',
+          endTime: '10:30',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().group.id as string;
+    };
+
+    const g1Id = await createGroupInA('M0011 Deadline G1');
+    const g2Id = await createGroupInA('M0011 Deadline G2');
+
+    // Helper: opens a client and begins a transaction whose frozen now() is guaranteed
+    // to be strictly inside the Tashkent calendar day for all tested offsets (never landing
+    // on an exact 00:00:00.000 boundary where start_at < end_at on the same date would be impossible).
+    const openClient = async (): Promise<pg.Client> => {
+      const client = new pg.Client({
+        connectionString: pgCtx.appDatabaseUrl,
+        options: '-c timezone=Asia/Tashkent',
+      });
+      await client.connect();
+      return client;
+    };
+
+    const beginSafeTx = async (client: pg.Client, endOffsetSql: string): Promise<void> => {
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        await client.query('BEGIN');
+        const check = await client.query<{ ok: boolean }>(
+          `WITH c AS (
+             SELECT (now() + $1::interval) AS end_at
+           ),
+           bounds AS (
+             SELECT
+               end_at,
+               (date_trunc('day', end_at AT TIME ZONE 'Asia/Tashkent') AT TIME ZONE 'Asia/Tashkent') AS day_start,
+               ((date_trunc('day', end_at AT TIME ZONE 'Asia/Tashkent') + INTERVAL '1 day') AT TIME ZONE 'Asia/Tashkent') AS next_day_start
+             FROM c
+           )
+           SELECT (end_at >= day_start + INTERVAL '10 milliseconds'
+                   AND end_at <= next_day_start - INTERVAL '10 milliseconds') AS ok
+             FROM bounds`,
+          [endOffsetSql],
+        );
+        if (check.rows[0]?.ok) return;
+        await client.query('ROLLBACK');
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error(`Could not obtain midnight-safe transaction timestamp for offset ${endOffsetSql}`);
+    };
+
+    // 1. Before deadline (now() = scheduled_end_at + 24h - 1s): PERMITTED
+    {
+      const client = await openClient();
+      try {
+        await beginSafeTx(client, '-23 hours -59 minutes -59 seconds');
+        const ins = await client.query<{ id: string }>(
+          `WITH bounds AS (
+             SELECT (now() - INTERVAL '23 hours 59 minutes 59 seconds') AS end_at
+           ),
+           safe_bounds AS (
+             SELECT
+               (end_at AT TIME ZONE 'Asia/Tashkent')::date AS ldate,
+               GREATEST(
+                 (date_trunc('day', end_at AT TIME ZONE 'Asia/Tashkent') AT TIME ZONE 'Asia/Tashkent'),
+                 end_at - INTERVAL '1 minute'
+               ) AS start_at,
+               end_at
+             FROM bounds
+           )
+           INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           SELECT $1, ldate, start_at, end_at FROM safe_bounds
+           RETURNING id`,
+          [g1Id],
+        );
+        const lessonId = ins.rows[0]!.id;
+
+        const upd = await client.query<{ status: string }>(
+          `UPDATE lessons SET status = 'COMPLETED' WHERE id = $1 RETURNING status::text`,
+          [lessonId],
+        );
+        expect(upd.rows[0]?.status).toBe('COMPLETED');
+
+        // Preserved invariant: COMPLETED is still terminal even before deadline
+        await expect(
+          client.query(`UPDATE lessons SET status = 'CANCELLED' WHERE id = $1`, [lessonId]),
+        ).rejects.toMatchObject({
+          code: '55000',
+          message: expect.stringMatching(/Lesson status COMPLETED is final/i),
+        });
+        await client.query('ROLLBACK');
+      } finally {
+        await client.end();
+      }
+    }
+
+    // 2. Exactly at deadline (now() === scheduled_end_at + 24h): REJECTED (55000)
+    {
+      const client = await openClient();
+      try {
+        await beginSafeTx(client, '-24 hours');
+        const ins = await client.query<{ id: string }>(
+          `WITH bounds AS (
+             SELECT (now() - INTERVAL '24 hours') AS end_at
+           ),
+           safe_bounds AS (
+             SELECT
+               (end_at AT TIME ZONE 'Asia/Tashkent')::date AS ldate,
+               GREATEST(
+                 (date_trunc('day', end_at AT TIME ZONE 'Asia/Tashkent') AT TIME ZONE 'Asia/Tashkent'),
+                 end_at - INTERVAL '1 minute'
+               ) AS start_at,
+               end_at
+             FROM bounds
+           )
+           INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           SELECT $1, ldate, start_at, end_at FROM safe_bounds
+           RETURNING id`,
+          [g1Id],
+        );
+        const lessonId = ins.rows[0]!.id;
+
+        await expect(
+          client.query(`UPDATE lessons SET status = 'COMPLETED' WHERE id = $1`, [lessonId]),
+        ).rejects.toMatchObject({
+          code: '55000',
+          message: expect.stringMatching(/Lesson is locked at scheduled_end_at \+ 24 hours/i),
+        });
+        await client.query('ROLLBACK');
+      } finally {
+        await client.end();
+      }
+    }
+
+    // 3. After deadline (now() = scheduled_end_at + 24h + 1s): REJECTED (55000)
+    {
+      const client = await openClient();
+      try {
+        await beginSafeTx(client, '-24 hours -1 second');
+        const ins = await client.query<{ id: string }>(
+          `WITH bounds AS (
+             SELECT (now() - INTERVAL '24 hours 1 second') AS end_at
+           ),
+           safe_bounds AS (
+             SELECT
+               (end_at AT TIME ZONE 'Asia/Tashkent')::date AS ldate,
+               GREATEST(
+                 (date_trunc('day', end_at AT TIME ZONE 'Asia/Tashkent') AT TIME ZONE 'Asia/Tashkent'),
+                 end_at - INTERVAL '1 minute'
+               ) AS start_at,
+               end_at
+             FROM bounds
+           )
+           INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+           SELECT $1, ldate, start_at, end_at FROM safe_bounds
+           RETURNING id`,
+          [g1Id],
+        );
+        const lessonId = ins.rows[0]!.id;
+
+        await expect(
+          client.query(`UPDATE lessons SET status = 'COMPLETED' WHERE id = $1`, [lessonId]),
+        ).rejects.toMatchObject({
+          code: '55000',
+          message: expect.stringMatching(/Lesson is locked at scheduled_end_at \+ 24 hours/i),
+        });
+        await client.query('ROLLBACK');
+      } finally {
+        await client.end();
+      }
+    }
+
+    // 4. Two lessons on the SAME lesson_date with different scheduled_end_at produce different deadlines
+    //    (early lesson is locked while later lesson on the exact same lesson_date remains editable).
+    //    beginSafeTx guarantees pivot = now() - 24h is strictly in [day_start + 10ms, next_day_start - 10ms],
+    //    so early_start < early_end <= pivot < late_end < next_day_start and late_start < late_end hold 24/7.
+    {
+      const client = await openClient();
+      try {
+        await beginSafeTx(client, '-24 hours');
+        const pair = await client.query<{
+          early_id: string;
+          late_id: string;
+          early_date: string;
+          late_date: string;
+          early_end: string;
+          late_end: string;
+        }>(
+          `WITH ctx AS (
+             SELECT
+               (now() - INTERVAL '24 hours') AS pivot,
+               ((now() - INTERVAL '24 hours') AT TIME ZONE 'Asia/Tashkent')::date AS target_date
+           ),
+           day_bounds AS (
+             SELECT
+               target_date,
+               (target_date::timestamp AT TIME ZONE 'Asia/Tashkent') AS day_start,
+               ((target_date + 1)::timestamp AT TIME ZONE 'Asia/Tashkent') AS next_day_start,
+               pivot
+             FROM ctx
+           ),
+           ends AS (
+             SELECT
+               target_date,
+               day_start,
+               pivot,
+               CASE
+                 WHEN pivot - day_start > INTERVAL '5 minutes' THEN pivot - INTERVAL '5 minutes'
+                 ELSE pivot
+               END AS early_end,
+               LEAST(next_day_start - INTERVAL '1 millisecond', pivot + INTERVAL '5 minutes') AS late_end
+             FROM day_bounds
+           ),
+           slots AS (
+             SELECT
+               target_date,
+               GREATEST(day_start, early_end - INTERVAL '5 minutes') AS early_start,
+               early_end,
+               GREATEST(day_start, LEAST(late_end - INTERVAL '1 millisecond', pivot + INTERVAL '1 minute')) AS late_start,
+               late_end
+             FROM ends
+           ),
+           ins_early AS (
+             INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+             SELECT $1, target_date, early_start, early_end FROM slots
+             RETURNING id, lesson_date::text AS ldate, scheduled_end_at::text AS end_at
+           ),
+           ins_late AS (
+             INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at)
+             SELECT $2, target_date, late_start, late_end FROM slots
+             RETURNING id, lesson_date::text AS ldate, scheduled_end_at::text AS end_at
+           )
+           SELECT ins_early.id AS early_id,
+                  ins_late.id AS late_id,
+                  ins_early.ldate AS early_date,
+                  ins_late.ldate AS late_date,
+                  ins_early.end_at AS early_end,
+                  ins_late.end_at AS late_end
+             FROM ins_early, ins_late`,
+          [g1Id, g2Id],
+        );
+
+        const row = pair.rows[0]!;
+        expect(row.early_date).toBe(row.late_date);
+        expect(row.early_end).not.toBe(row.late_end);
+
+        // Earlier-ending lesson on same lesson_date is LOCKED
+        await client.query('SAVEPOINT sp_early');
+        await expect(
+          client.query(`UPDATE lessons SET status = 'COMPLETED' WHERE id = $1`, [row.early_id]),
+        ).rejects.toMatchObject({
+          code: '55000',
+          message: expect.stringMatching(/Lesson is locked at scheduled_end_at \+ 24 hours/i),
+        });
+        await client.query('ROLLBACK TO SAVEPOINT sp_early');
+
+        // Preserved immutability invariants on the editable lesson
+        await client.query('SAVEPOINT sp_grp');
+        await expect(
+          client.query(`UPDATE lessons SET group_id = $1 WHERE id = $2`, [g1Id, row.late_id]),
+        ).rejects.toMatchObject({
+          code: '55000',
+          message: expect.stringMatching(/lessons\.group_id is immutable/i),
+        });
+        await client.query('ROLLBACK TO SAVEPOINT sp_grp');
+
+        await client.query('SAVEPOINT sp_date');
+        await expect(
+          client.query(`UPDATE lessons SET lesson_date = lesson_date + 1 WHERE id = $1`, [
+            row.late_id,
+          ]),
+        ).rejects.toMatchObject({
+          code: '55000',
+          message: expect.stringMatching(/lessons\.lesson_date is immutable/i),
+        });
+        await client.query('ROLLBACK TO SAVEPOINT sp_date');
+
+        // Later-ending lesson on the exact same lesson_date is EDITABLE
+        const lateUpd = await client.query<{ status: string }>(
+          `UPDATE lessons SET status = 'COMPLETED' WHERE id = $1 RETURNING status::text`,
+          [row.late_id],
+        );
+        expect(lateUpd.rows[0]?.status).toBe('COMPLETED');
+
+        await client.query('ROLLBACK');
+      } finally {
+        await client.end();
+      }
+    }
+  });
 });

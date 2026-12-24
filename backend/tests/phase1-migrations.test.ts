@@ -1184,7 +1184,7 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
       );
 
       const applied = await applyMigrations(adminDatabaseUrl, appRole);
-      expect(applied).toEqual(['0010_phase1_lock_batch_privileges.sql']);
+      expect(applied).toContain('0010_phase1_lock_batch_privileges.sql');
 
       const privs = await adminPool.query<{
         public_exec: boolean;
@@ -1205,6 +1205,32 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
         app_exec: true,
         owner_exec: true,
       });
+    });
+  });
+
+  it('Migration 0011 upgrade: aligns enforce_lesson_rules deadline to scheduled_end_at + 24 hours cleanly from 0010', async () => {
+    await withTempPgAtMigration('0010_phase1_lock_batch_privileges.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      const applied = await applyMigrations(adminDatabaseUrl);
+      expect(applied).toEqual(['0011_phase1_lesson_deadline_alignment.sql']);
+
+      const fnRes = await adminPool.query<{ prosrc: string }>(
+        `SELECT prosrc FROM pg_proc WHERE proname = 'enforce_lesson_rules'`,
+      );
+      expect(fnRes.rows.length).toBe(1);
+      expect(fnRes.rows[0]!.prosrc).toContain("OLD.scheduled_end_at + INTERVAL '24 hours'");
+      expect(fnRes.rows[0]!.prosrc).not.toContain('OLD.lesson_date + 2');
+
+      // Verify lessons_enforce_rules trigger remains enabled for BEFORE INSERT OR UPDATE
+      const trigRes = await adminPool.query<{ tgenabled: string; tgdef: string }>(
+        `SELECT tgenabled, pg_get_triggerdef(oid) AS tgdef
+           FROM pg_trigger
+          WHERE tgrelid = 'lessons'::regclass
+            AND tgname = 'lessons_enforce_rules'
+            AND NOT tgisinternal`,
+      );
+      expect(trigRes.rows.length).toBe(1);
+      expect(trigRes.rows[0]!.tgenabled).toBe('O');
+      expect(trigRes.rows[0]!.tgdef).toMatch(/BEFORE INSERT OR UPDATE ON public\.lessons/i);
     });
   });
 
