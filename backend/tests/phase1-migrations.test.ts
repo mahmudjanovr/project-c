@@ -1172,6 +1172,42 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
     });
   });
 
+  it('Migration 0010 upgrade: revokes PUBLIC EXECUTE on lock_group_lesson_batch while preserving educore_app and owner EXECUTE', async () => {
+    await withTempPgAtMigration('0009_phase1_lesson_gm_concurrency.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      const appRole = 'educore_app';
+      const probeRole = 'unpriv_probe';
+      await adminPool.query(
+        `CREATE ROLE "${appRole}" LOGIN PASSWORD 'TempUpgradePass123!' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`,
+      );
+      await adminPool.query(
+        `CREATE ROLE "${probeRole}" LOGIN PASSWORD 'TempProbePass123!' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`,
+      );
+
+      const applied = await applyMigrations(adminDatabaseUrl, appRole);
+      expect(applied).toEqual(['0010_phase1_lock_batch_privileges.sql']);
+
+      const privs = await adminPool.query<{
+        public_exec: boolean;
+        probe_exec: boolean;
+        app_exec: boolean;
+        owner_exec: boolean;
+      }>(
+        `SELECT
+           has_function_privilege('public', 'public.lock_group_lesson_batch(uuid, timestamptz, timestamptz)', 'EXECUTE') AS public_exec,
+           has_function_privilege($2, 'public.lock_group_lesson_batch(uuid, timestamptz, timestamptz)', 'EXECUTE') AS probe_exec,
+           has_function_privilege($1, 'public.lock_group_lesson_batch(uuid, timestamptz, timestamptz)', 'EXECUTE') AS app_exec,
+           has_function_privilege(current_user, 'public.lock_group_lesson_batch(uuid, timestamptz, timestamptz)', 'EXECUTE') AS owner_exec`,
+        [appRole, probeRole],
+      );
+      expect(privs.rows[0]).toEqual({
+        public_exec: false,
+        probe_exec: false,
+        app_exec: true,
+        owner_exec: true,
+      });
+    });
+  });
+
   it('preserves historical MANAGER audit_logs rows intact when migration 0003 removes MANAGER from user_role', async () => {
     await withTempPgAtMigration('0002_slice2_academics.sql', async ({ adminPool, adminDatabaseUrl }) => {
       await adminPool.query(

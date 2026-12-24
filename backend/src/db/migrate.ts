@@ -103,6 +103,8 @@ export async function applyMigrations(
       );
       if (fnExists.rows[0]?.exists) {
         await client.query(`
+          REVOKE EXECUTE ON FUNCTION public.lock_group_lesson_batch(UUID, TIMESTAMPTZ, TIMESTAMPTZ)
+          FROM PUBLIC;
           GRANT EXECUTE ON FUNCTION public.lock_group_lesson_batch(UUID, TIMESTAMPTZ, TIMESTAMPTZ)
           TO ${escapedRole};
         `);
