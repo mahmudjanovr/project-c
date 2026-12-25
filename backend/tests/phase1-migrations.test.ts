@@ -1292,6 +1292,477 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
     });
   });
 
+  it('C1.2c regression: migration 0004 preserves multi-group memberships, adjacent scheduled and historical lessons, and teacher assignments across 3+ branches', async () => {
+    await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      // 1. Seed 3 independent branches and sort deterministically by UUID so nonPrimary1 & nonPrimary2 undergo 0004 split
+      const insertedBranches = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name)
+           VALUES ('MultiLesson B1'), ('MultiLesson B2'), ('MultiLesson B3')
+           RETURNING id`,
+        )
+      ).rows;
+      const sortedBranches = (
+        await adminPool.query<{ id: string }>(
+          `SELECT id FROM branches WHERE id = ANY($1::uuid[]) ORDER BY id ASC`,
+          [insertedBranches.map((r) => r.id)],
+        )
+      ).rows;
+      const primaryBranchId = sortedBranches[0]!.id;
+      const nonPrimary1Id = sortedBranches[1]!.id;
+      const nonPrimary2Id = sortedBranches[2]!.id;
+
+      // 2. Seed 2 shared legacy subjects split across all 3 branches
+      const legacyMathId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (name) VALUES ('Matematika MultiLesson') RETURNING id`,
+        )
+      ).rows[0]!.id;
+      const legacyEngId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (name) VALUES ('Ingliz tili MultiLesson') RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      // 3. Seed groups across all 3 branches
+      // Primary branch: 1 Math group
+      const gPrimaryMathId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'Primary Math-1', 'ODD', '09:00', '10:30') RETURNING id`,
+          [primaryBranchId, legacyMathId],
+        )
+      ).rows[0]!.id;
+      const gPrimaryEngId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'Primary Eng-1', 'EVEN', '11:00', '12:30') RETURNING id`,
+          [primaryBranchId, legacyEngId],
+        )
+      ).rows[0]!.id;
+
+      // Non-primary branch 1: 2 active groups (adjacent 09:00-10:30 & 10:30-12:00) + 1 historical Math group
+      const gNp1MathActiveId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'NP1 Math Active', 'ODD', '09:00', '10:30') RETURNING id`,
+          [nonPrimary1Id, legacyMathId],
+        )
+      ).rows[0]!.id;
+      const gNp1EngActiveId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'NP1 Eng Active', 'ODD', '10:30', '12:00') RETURNING id`,
+          [nonPrimary1Id, legacyEngId],
+        )
+      ).rows[0]!.id;
+      const gNp1MathHistId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'NP1 Math Historical', 'EVEN', '14:00', '15:30') RETURNING id`,
+          [nonPrimary1Id, legacyMathId],
+        )
+      ).rows[0]!.id;
+
+      // Non-primary branch 2: Math + Eng groups
+      const gNp2MathId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'NP2 Math-1', 'ODD', '09:00', '10:30') RETURNING id`,
+          [nonPrimary2Id, legacyMathId],
+        )
+      ).rows[0]!.id;
+      const gNp2EngId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'NP2 Eng-1', 'EVEN', '14:00', '15:30') RETURNING id`,
+          [nonPrimary2Id, legacyEngId],
+        )
+      ).rows[0]!.id;
+
+      // 4. Seed branch-scoped TEACHER users and group_teacher_assignments across all 3 branches
+      const teacherPrimaryId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO users (email, full_name, password_hash, role, branch_id)
+           VALUES ('teacher.p@educore.uz', 'Teacher Primary', 'dummyhash', 'TEACHER', $1) RETURNING id`,
+          [primaryBranchId],
+        )
+      ).rows[0]!.id;
+      const teacherNp1Id = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO users (email, full_name, password_hash, role, branch_id)
+           VALUES ('teacher.np1@educore.uz', 'Teacher NP1', 'dummyhash', 'TEACHER', $1) RETURNING id`,
+          [nonPrimary1Id],
+        )
+      ).rows[0]!.id;
+      const teacherNp2Id = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO users (email, full_name, password_hash, role, branch_id)
+           VALUES ('teacher.np2@educore.uz', 'Teacher NP2', 'dummyhash', 'TEACHER', $1) RETURNING id`,
+          [nonPrimary2Id],
+        )
+      ).rows[0]!.id;
+
+      await adminPool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+         VALUES ($1, $2, now()),
+                ($3, $4, now()),
+                ($5, $4, now()),
+                ($6, $7, now())`,
+        [
+          gPrimaryMathId,
+          teacherPrimaryId,
+          gNp1MathActiveId,
+          teacherNp1Id,
+          gNp1EngActiveId,
+          gNp2MathId,
+          teacherNp2Id,
+        ],
+      );
+
+      // 5. Seed students across all 3 branches
+      const studentPrimaryId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO students (branch_id, full_name) VALUES ($1, 'Primary Student') RETURNING id`,
+          [primaryBranchId],
+        )
+      ).rows[0]!.id;
+      const studentNp1MultiId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO students (branch_id, full_name) VALUES ($1, 'NP1 MultiGroup Student') RETURNING id`,
+          [nonPrimary1Id],
+        )
+      ).rows[0]!.id;
+      const studentNp2Id = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO students (branch_id, full_name) VALUES ($1, 'NP2 Student') RETURNING id`,
+          [nonPrimary2Id],
+        )
+      ).rows[0]!.id;
+
+      // Active memberships:
+      // - studentNp1MultiId enrolled in BOTH gNp1MathActiveId (09:00-10:30) and gNp1EngActiveId (10:30-12:00)
+      // - students in primaryBranchId and nonPrimary2Id
+      await adminPool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, now()),
+                ($5, $6, $7, $4, now()),
+                ($5, $6, $8, $9, now()),
+                ($10, $11, $12, $9, now())`,
+        [
+          primaryBranchId,
+          studentPrimaryId,
+          gPrimaryMathId,
+          legacyMathId,
+          nonPrimary1Id,
+          studentNp1MultiId,
+          gNp1MathActiveId,
+          gNp1EngActiveId,
+          legacyEngId,
+          nonPrimary2Id,
+          studentNp2Id,
+          gNp2EngId,
+        ],
+      );
+
+      // Historical (closed) memberships:
+      // - studentNp1MultiId had a closed Math membership in gNp1MathHistId (30d..10d ago, non-overlapping with active Math)
+      // - studentNp2Id had a closed Math membership in gNp2MathId (25d..5d ago)
+      await adminPool.query(`ALTER TABLE group_memberships DISABLE TRIGGER gm_enforce_rules`);
+      await adminPool.query(
+        `INSERT INTO group_memberships
+           (branch_id, student_id, group_id, subject_id, effective_from, effective_to, created_at)
+         VALUES ($1, $2, $3, $4, now() - interval '30 days', now() - interval '10 days', now() - interval '30 days'),
+                ($5, $6, $7, $4, now() - interval '25 days', now() - interval '5 days', now() - interval '25 days')`,
+        [
+          nonPrimary1Id,
+          studentNp1MultiId,
+          gNp1MathHistId,
+          legacyMathId,
+          nonPrimary2Id,
+          studentNp2Id,
+          gNp2MathId,
+        ],
+      );
+      await adminPool.query(`ALTER TABLE group_memberships ENABLE TRIGGER gm_enforce_rules`);
+
+      // 6. Seed scheduled (adjacent 09:00-10:30 & 10:30-12:00) and historical (COMPLETED, CANCELLED, RESCHEDULED) lessons
+      const insertLesson = async (
+        groupId: string,
+        dayOffset: number,
+        startTime: string,
+        endTime: string,
+        status: 'SCHEDULED' | 'COMPLETED' | 'CANCELLED' | 'RESCHEDULED',
+        rescheduledFromLessonId: string | null = null,
+      ): Promise<string> => {
+        const res = await adminPool.query<{ id: string }>(
+          `WITH d AS (
+             SELECT ((now() AT TIME ZONE 'Asia/Tashkent')::date + $2::int) AS target_date
+           )
+           INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at, status, rescheduled_from_lesson_id)
+           SELECT $1,
+                  d.target_date,
+                  (d.target_date::text || ' ' || $3)::timestamp AT TIME ZONE 'Asia/Tashkent',
+                  (d.target_date::text || ' ' || $4)::timestamp AT TIME ZONE 'Asia/Tashkent',
+                  $5::lesson_status,
+                  $6
+             FROM d
+           RETURNING id`,
+          [groupId, dayOffset, startTime, endTime, status, rescheduledFromLessonId],
+        );
+        return res.rows[0]!.id;
+      };
+
+      // Adjacent scheduled lessons for studentNp1MultiId & teacherNp1Id in non-primary branch 1
+      await insertLesson(gNp1MathActiveId, 2, '09:00:00', '10:30:00', 'SCHEDULED');
+      await insertLesson(gNp1EngActiveId, 2, '10:30:00', '12:00:00', 'SCHEDULED');
+
+      // Historical lessons in non-primary branch 1 (within the closed membership window 30d..10d ago)
+      await insertLesson(gNp1MathHistId, -20, '14:00:00', '15:30:00', 'COMPLETED');
+      await insertLesson(gNp1MathHistId, -18, '14:00:00', '15:30:00', 'CANCELLED');
+      const rescheduledOriginalId = await insertLesson(gNp1MathHistId, -16, '14:00:00', '15:30:00', 'RESCHEDULED');
+      await insertLesson(gNp1MathHistId, -15, '14:00:00', '15:30:00', 'COMPLETED', rescheduledOriginalId);
+
+      // Lessons in primary branch and non-primary branch 2
+      await insertLesson(gPrimaryMathId, 2, '09:00:00', '10:30:00', 'SCHEDULED');
+      await insertLesson(gPrimaryEngId, -12, '11:00:00', '12:30:00', 'COMPLETED');
+      await insertLesson(gNp2EngId, 2, '14:00:00', '15:30:00', 'SCHEDULED');
+      await insertLesson(gNp2MathId, -14, '09:00:00', '10:30:00', 'COMPLETED');
+
+      // Verify pre-migration that check_gm_lesson_overlaps()'s self-join (gm1 -> l1, gm2 -> l2)
+      // genuinely evaluates a non-empty candidate set for studentNp1MultiId in nonPrimary1Id
+      const candidatePairsRes = await adminPool.query<{ pair_count: number }>(
+        `SELECT count(*)::int AS pair_count
+           FROM group_memberships gm1
+           JOIN lessons l1 ON l1.group_id = gm1.group_id
+           JOIN group_memberships gm2
+             ON gm2.student_id = gm1.student_id
+            AND gm2.id <> gm1.id
+           JOIN lessons l2 ON l2.group_id = gm2.group_id
+          WHERE gm1.branch_id = $1
+            AND gm1.student_id = $2
+            AND l1.status NOT IN ('CANCELLED', 'RESCHEDULED')
+            AND l2.status NOT IN ('CANCELLED', 'RESCHEDULED')
+            AND l1.id <> l2.id
+            AND tstzrange(l1.scheduled_start_at, l1.scheduled_end_at, '[)')
+                && tstzrange(gm1.effective_from, COALESCE(gm1.effective_to, 'infinity'::timestamptz), '[)')
+            AND tstzrange(l2.scheduled_start_at, l2.scheduled_end_at, '[)')
+                && tstzrange(gm2.effective_from, COALESCE(gm2.effective_to, 'infinity'::timestamptz), '[)')`,
+        [nonPrimary1Id, studentNp1MultiId],
+      );
+      expect(candidatePairsRes.rows[0]!.pair_count).toBeGreaterThan(0);
+
+      // Snapshot memberships, lessons, and teacher assignments before migration 0004
+      interface MembershipSnapshot {
+        id: string;
+        branch_id: string;
+        student_id: string;
+        group_id: string;
+        subject_id: string;
+        effective_from: string;
+        effective_to: string | null;
+        created_at: string;
+      }
+      interface LessonSnapshot {
+        id: string;
+        group_id: string;
+        lesson_date: string;
+        scheduled_start_at: string;
+        scheduled_end_at: string;
+        status: string;
+        rescheduled_from_lesson_id: string | null;
+        created_at: string;
+      }
+      interface TeacherAssignmentSnapshot {
+        id: string;
+        group_id: string;
+        teacher_id: string;
+        effective_from: string;
+        effective_to: string | null;
+        created_at: string;
+      }
+
+      const fetchMemberships = async (): Promise<Map<string, MembershipSnapshot>> => {
+        const res = await adminPool.query<MembershipSnapshot>(
+          `SELECT id, branch_id, student_id, group_id, subject_id,
+                  effective_from::text AS effective_from,
+                  effective_to::text AS effective_to,
+                  created_at::text AS created_at
+             FROM group_memberships
+            ORDER BY id`,
+        );
+        return new Map(res.rows.map((r) => [r.id, r]));
+      };
+      const fetchLessons = async (): Promise<Map<string, LessonSnapshot>> => {
+        const res = await adminPool.query<LessonSnapshot>(
+          `SELECT id, group_id, lesson_date::text AS lesson_date,
+                  scheduled_start_at::text AS scheduled_start_at,
+                  scheduled_end_at::text AS scheduled_end_at,
+                  status::text AS status,
+                  rescheduled_from_lesson_id,
+                  created_at::text AS created_at
+             FROM lessons
+            ORDER BY id`,
+        );
+        return new Map(res.rows.map((r) => [r.id, r]));
+      };
+      const fetchTeacherAssignments = async (): Promise<Map<string, TeacherAssignmentSnapshot>> => {
+        const res = await adminPool.query<TeacherAssignmentSnapshot>(
+          `SELECT id, group_id, teacher_id,
+                  effective_from::text AS effective_from,
+                  effective_to::text AS effective_to,
+                  created_at::text AS created_at
+             FROM group_teacher_assignments
+            ORDER BY id`,
+        );
+        return new Map(res.rows.map((r) => [r.id, r]));
+      };
+
+      const beforeMemberships = await fetchMemberships();
+      const beforeLessons = await fetchLessons();
+      const beforeAssignments = await fetchTeacherAssignments();
+      expect(beforeMemberships.size).toBe(6);
+      expect(beforeLessons.size).toBe(10);
+      expect(beforeAssignments.size).toBe(4);
+
+      // 7. Apply migration 0004 and subsequent migrations
+      const applied = await applyMigrations(adminDatabaseUrl);
+      expect(applied).toContain('0004_phase1_branch_scoped_subjects.sql');
+
+      // Verify groups now reference their own branch-specific subjects
+      const groupSubjectRes = await adminPool.query<{
+        id: string;
+        branch_id: string;
+        subject_id: string;
+        subject_branch_id: string;
+      }>(
+        `SELECT g.id, g.branch_id, g.subject_id, s.branch_id AS subject_branch_id
+           FROM groups g
+           JOIN subjects s ON s.id = g.subject_id`,
+      );
+      expect(groupSubjectRes.rows.length).toBe(7);
+      expect(groupSubjectRes.rows.every((g) => g.branch_id === g.subject_branch_id)).toBe(true);
+      const groupSubjectMap = new Map(groupSubjectRes.rows.map((g) => [g.id, g.subject_id]));
+
+      // Membership preservation: exact IDs, relationships, active/historical states; only subject_id updated to branch subject
+      const afterMemberships = await fetchMemberships();
+      expect(afterMemberships.size).toBe(beforeMemberships.size);
+      expect(new Set(afterMemberships.keys())).toEqual(new Set(beforeMemberships.keys()));
+      for (const [memId, before] of beforeMemberships) {
+        const after = afterMemberships.get(memId)!;
+        expect(after).toEqual({
+          ...before,
+          subject_id: groupSubjectMap.get(before.group_id)!,
+        });
+      }
+
+      // Lesson preservation: all 10 lessons (SCHEDULED, COMPLETED, CANCELLED, RESCHEDULED) unchanged bit-for-bit
+      const afterLessons = await fetchLessons();
+      expect(afterLessons.size).toBe(beforeLessons.size);
+      expect(new Set(afterLessons.keys())).toEqual(new Set(beforeLessons.keys()));
+      for (const [lessonId, before] of beforeLessons) {
+        expect(afterLessons.get(lessonId)).toEqual(before);
+      }
+
+      // Teacher assignment preservation: all 4 assignments unchanged bit-for-bit
+      const afterAssignments = await fetchTeacherAssignments();
+      expect(afterAssignments.size).toBe(beforeAssignments.size);
+      expect(new Set(afterAssignments.keys())).toEqual(new Set(beforeAssignments.keys()));
+      for (const [assignId, before] of beforeAssignments) {
+        expect(afterAssignments.get(assignId)).toEqual(before);
+      }
+
+      // Trigger & constraint integrity
+      const triggerCheck = await adminPool.query<{ tgname: string; tgenabled: string }>(
+        `SELECT tgname, tgenabled
+           FROM pg_trigger
+          WHERE tgrelid = 'group_memberships'::regclass
+            AND tgname = 'gm_check_lesson_overlaps'
+            AND NOT tgisinternal`,
+      );
+      expect(triggerCheck.rows).toEqual([{ tgname: 'gm_check_lesson_overlaps', tgenabled: 'O' }]);
+
+      const constraintCheck = await adminPool.query<{ conname: string; convalidated: boolean }>(
+        `SELECT conname, convalidated
+           FROM pg_constraint
+          WHERE conname IN (
+            'gm_one_group_per_subject_per_student',
+            'gm_group_same_branch_subject_fk'
+          )
+          ORDER BY conname`,
+      );
+      expect(constraintCheck.rows).toEqual([
+        { conname: 'gm_group_same_branch_subject_fk', convalidated: true },
+        { conname: 'gm_one_group_per_subject_per_student', convalidated: true },
+      ]);
+
+      // Post-migration invalid overlap is rejected (09:30-11:00 overlaps both 09:00-10:30 and 10:30-12:00)
+      const np1PhysicsId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (branch_id, name) VALUES ($1, 'Fizika PostMig') RETURNING id`,
+          [nonPrimary1Id],
+        )
+      ).rows[0]!.id;
+      const conflictingGroupId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'NP1 Physics Conflict', 'ODD', '09:30', '11:00') RETURNING id`,
+          [nonPrimary1Id, np1PhysicsId],
+        )
+      ).rows[0]!.id;
+      await insertLesson(conflictingGroupId, 2, '09:30:00', '11:00:00', 'SCHEDULED');
+
+      await expect(
+        adminPool.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, now())`,
+          [nonPrimary1Id, studentNp1MultiId, conflictingGroupId, np1PhysicsId],
+        ),
+      ).rejects.toMatchObject({
+        code: '23P01',
+        message: expect.stringMatching(/STUDENT_LESSON_OVERLAP/i),
+      });
+
+      // Post-migration same-subject exclusion remains enforced on the split subject ID
+      const np1MathSubjectId = groupSubjectMap.get(gNp1MathActiveId)!;
+      const secondMathGroupId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'NP1 Math Duplicate Subject', 'EVEN', '16:00', '17:30') RETURNING id`,
+          [nonPrimary1Id, np1MathSubjectId],
+        )
+      ).rows[0]!.id;
+
+      await expect(
+        adminPool.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, now())`,
+          [nonPrimary1Id, studentNp1MultiId, secondMathGroupId, np1MathSubjectId],
+        ),
+      ).rejects.toMatchObject({
+        code: '23P01',
+        constraint: 'gm_one_group_per_subject_per_student',
+      });
+
+      // Valid adjacent lesson (12:00-13:30 back-to-back with 10:30-12:00) continues to be accepted
+      const adjacentGroupId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'NP1 Physics Adjacent', 'ODD', '12:00', '13:30') RETURNING id`,
+          [nonPrimary1Id, np1PhysicsId],
+        )
+      ).rows[0]!.id;
+      await insertLesson(adjacentGroupId, 2, '12:00:00', '13:30:00', 'SCHEDULED');
+
+      const adjacentMemRes = await adminPool.query<{ id: string }>(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, now()) RETURNING id`,
+        [nonPrimary1Id, studentNp1MultiId, adjacentGroupId, np1PhysicsId],
+      );
+      expect(adjacentMemRes.rowCount).toBe(1);
+    });
+  });
+
   it('C1.3 regression: migration 0004 preserves existing scheduled lessons during subject branch split and keeps overlap protections active', async () => {
     await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
       // Seed 2 branches deterministically ordered by UUID so nonPrimaryBranchId is split by 0004
