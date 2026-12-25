@@ -1042,6 +1042,256 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
     });
   });
 
+  it('C1.2b regression (Scenario A): migration 0004 preserves valid pre-assigned subjects.branch_id ownership and enforces immutability', async () => {
+    await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      // 1. Seed 2 independent branches
+      const b1 = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name) VALUES ('Preassign Valid B1') RETURNING id`,
+        )
+      ).rows[0]!.id;
+      const b2 = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name) VALUES ('Preassign Valid B2') RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      // 2. Operator pre-remediation: add nullable subjects.branch_id matching migration 0004's contract
+      await adminPool.query(`
+        ALTER TABLE subjects
+          ADD COLUMN IF NOT EXISTS branch_id UUID NULL REFERENCES branches(id) ON DELETE RESTRICT
+      `);
+
+      // 3. Assign an otherwise orphaned subject (no groups) to B2 with explicit metadata
+      const orphanSubjectId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (branch_id, name, is_active, created_at, updated_at)
+           VALUES (
+             $1,
+             'Preassigned Orphan',
+             false,
+             TIMESTAMPTZ '2024-02-10 09:15:00+05',
+             TIMESTAMPTZ '2024-05-18 16:20:00+05'
+           )
+           RETURNING id`,
+          [b2],
+        )
+      ).rows[0]!.id;
+
+      const beforeSubject = (
+        await adminPool.query<{
+          id: string;
+          branch_id: string;
+          name: string;
+          is_active: boolean;
+          created_at: string;
+          updated_at: string;
+        }>(
+          `SELECT id,
+                  branch_id,
+                  name,
+                  is_active,
+                  created_at::text AS created_at,
+                  updated_at::text AS updated_at
+             FROM subjects
+            WHERE id = $1`,
+          [orphanSubjectId],
+        )
+      ).rows[0]!;
+
+      // 4. Execute migration 0004 and subsequent migrations
+      const applied = await applyMigrations(adminDatabaseUrl);
+      expect(applied).toContain('0004_phase1_branch_scoped_subjects.sql');
+
+      // 5. Verify exact preservation with no unnecessary clones
+      const afterSubjects = (
+        await adminPool.query<{
+          id: string;
+          branch_id: string;
+          name: string;
+          is_active: boolean;
+          created_at: string;
+          updated_at: string;
+        }>(
+          `SELECT id,
+                  branch_id,
+                  name,
+                  is_active,
+                  created_at::text AS created_at,
+                  updated_at::text AS updated_at
+             FROM subjects`,
+        )
+      ).rows;
+
+      expect(afterSubjects.length).toBe(1);
+      expect(afterSubjects[0]).toEqual(beforeSubject);
+      expect(afterSubjects[0]!.id).toBe(orphanSubjectId);
+      expect(afterSubjects[0]!.branch_id).toBe(b2);
+
+      // 6. Verify subjects_immutable_branch trigger is enabled and rejects branch changes
+      const triggerCheck = await adminPool.query<{ tgname: string; tgenabled: string }>(
+        `SELECT tgname, tgenabled
+           FROM pg_trigger
+          WHERE tgrelid = 'subjects'::regclass
+            AND tgname = 'subjects_immutable_branch'
+            AND NOT tgisinternal`,
+      );
+      expect(triggerCheck.rows).toEqual([{ tgname: 'subjects_immutable_branch', tgenabled: 'O' }]);
+
+      await expect(
+        adminPool.query(`UPDATE subjects SET branch_id = $1 WHERE id = $2`, [b1, orphanSubjectId]),
+      ).rejects.toMatchObject({
+        code: '55000',
+        message: expect.stringMatching(/subjects\.branch_id is immutable/i),
+      });
+    });
+  });
+
+  it('C1.2b regression (Scenario B): migration 0004 rejects conflicting pre-assigned subjects.branch_id and rolls back cleanly', async () => {
+    await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      // Seed 2 branches
+      const b1 = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name) VALUES ('Preassign Conflict B1') RETURNING id`,
+        )
+      ).rows[0]!.id;
+      const b2 = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name) VALUES ('Preassign Conflict B2') RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      // Operator pre-remediation adds subjects.branch_id, then assigns subject to B2
+      // while an existing group referencing it belongs to B1
+      await adminPool.query(`
+        ALTER TABLE subjects
+          ADD COLUMN IF NOT EXISTS branch_id UUID NULL REFERENCES branches(id) ON DELETE RESTRICT
+      `);
+
+      const conflictSubjectId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (branch_id, name, is_active, created_at, updated_at)
+           VALUES (
+             $1,
+             'Conflicting Subject',
+             true,
+             TIMESTAMPTZ '2024-04-01 10:00:00+05',
+             TIMESTAMPTZ '2024-04-02 12:00:00+05'
+           )
+           RETURNING id`,
+          [b2],
+        )
+      ).rows[0]!.id;
+
+      const groupB1Id = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+           VALUES ($1, $2, 'Conflict Group B1', 'ODD', '09:00', '10:30')
+           RETURNING id`,
+          [b1, conflictSubjectId],
+        )
+      ).rows[0]!.id;
+
+      const beforeSubject = (
+        await adminPool.query<{
+          id: string;
+          branch_id: string;
+          name: string;
+          is_active: boolean;
+          created_at: string;
+          updated_at: string;
+        }>(
+          `SELECT id,
+                  branch_id,
+                  name,
+                  is_active,
+                  created_at::text AS created_at,
+                  updated_at::text AS updated_at
+             FROM subjects`,
+        )
+      ).rows;
+
+      const beforeGroup = (
+        await adminPool.query<{ id: string; branch_id: string; subject_id: string; name: string }>(
+          `SELECT id, branch_id, subject_id, name FROM groups`,
+        )
+      ).rows;
+
+      // Migration 0004 must reject the cross-branch conflict via groups_same_branch_subject_fk (23503)
+      await expect(applyMigrations(adminDatabaseUrl)).rejects.toMatchObject({
+        code: '23503',
+        constraint: 'groups_same_branch_subject_fk',
+      });
+
+      // Verify transactional rollback left pre-migration state completely intact
+      const migCheck = await adminPool.query<{ filename: string }>(
+        `SELECT filename FROM schema_migrations WHERE filename = '0004_phase1_branch_scoped_subjects.sql'`,
+      );
+      expect(migCheck.rowCount).toBe(0);
+
+      // No silent ownership rewrite and no subject clones
+      const afterSubject = (
+        await adminPool.query<{
+          id: string;
+          branch_id: string;
+          name: string;
+          is_active: boolean;
+          created_at: string;
+          updated_at: string;
+        }>(
+          `SELECT id,
+                  branch_id,
+                  name,
+                  is_active,
+                  created_at::text AS created_at,
+                  updated_at::text AS updated_at
+             FROM subjects`,
+        )
+      ).rows;
+      expect(afterSubject).toEqual(beforeSubject);
+
+      const afterGroup = (
+        await adminPool.query<{ id: string; branch_id: string; subject_id: string; name: string }>(
+          `SELECT id, branch_id, subject_id, name FROM groups`,
+        )
+      ).rows;
+      expect(afterGroup).toEqual(beforeGroup);
+
+      // Schema changes from 0004 were rolled back: branch_id remains nullable,
+      // subjects_name_key still exists, and 0004 constraints/triggers are absent
+      const colNullability = await adminPool.query<{ is_nullable: string }>(
+        `SELECT is_nullable
+           FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'subjects'
+            AND column_name = 'branch_id'`,
+      );
+      expect(colNullability.rows).toEqual([{ is_nullable: 'YES' }]);
+
+      const constraintCheck = await adminPool.query<{ conname: string }>(
+        `SELECT conname
+           FROM pg_constraint
+          WHERE conname IN (
+            'subjects_name_key',
+            'subjects_branch_name_unique',
+            'subjects_branch_id_unique',
+            'groups_same_branch_subject_fk'
+          )
+          ORDER BY conname`,
+      );
+      expect(constraintCheck.rows).toEqual([{ conname: 'subjects_name_key' }]);
+
+      const triggerCheck = await adminPool.query<{ tgname: string }>(
+        `SELECT tgname
+           FROM pg_trigger
+          WHERE tgrelid = 'subjects'::regclass
+            AND tgname IN ('subjects_immutable_branch', 'subjects_no_delete')
+            AND NOT tgisinternal`,
+      );
+      expect(triggerCheck.rowCount).toBe(0);
+    });
+  });
+
   it('C1.3 regression: migration 0004 preserves existing scheduled lessons during subject branch split and keeps overlap protections active', async () => {
     await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
       // Seed 2 branches deterministically ordered by UUID so nonPrimaryBranchId is split by 0004
