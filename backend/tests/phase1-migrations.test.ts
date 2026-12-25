@@ -708,6 +708,340 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
     });
   });
 
+  it('C1.2a regression: migration 0004 preserves asymmetric branch-scoped subject ownership and metadata', async () => {
+    await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      // Seed 3 independent branches without assuming UUID ordering
+      const b1 = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name) VALUES ('Branch Asymmetric 1') RETURNING id`,
+        )
+      ).rows[0]!.id;
+      const b2 = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name) VALUES ('Branch Asymmetric 2') RETURNING id`,
+        )
+      ).rows[0]!.id;
+      const b3 = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name) VALUES ('Branch Asymmetric 3') RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      // Derive expected primary branch per subject using PostgreSQL's own UUID ordering
+      // (matching `array_agg(DISTINCT g.branch_id ORDER BY g.branch_id)` in migration 0004)
+      const minBranchUuid = async (branchIds: string[]): Promise<string> => {
+        const res = await adminPool.query<{ id: string }>(
+          `SELECT id FROM unnest($1::uuid[]) AS t(id) ORDER BY id ASC LIMIT 1`,
+          [branchIds],
+        );
+        return res.rows[0]!.id;
+      };
+
+      const expectedPrimarySharedAll = await minBranchUuid([b1, b2, b3]);
+      const expectedPrimaryPartial = await minBranchUuid([b2, b3]);
+
+      // Seed 3 legacy subjects with asymmetric branch usage and explicit metadata on SubjectSolo
+      const legacySharedAllId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (name) VALUES ('SubjectSharedAll') RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      const legacyPartialId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (name) VALUES ('SubjectPartial') RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      const legacySoloId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (name, is_active, created_at, updated_at)
+           VALUES (
+             'SubjectSolo',
+             false,
+             TIMESTAMPTZ '2024-03-15 08:30:00+05',
+             TIMESTAMPTZ '2024-06-20 14:45:00+05'
+           )
+           RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      interface SubjectSnapshot {
+        id: string;
+        name: string;
+        is_active: boolean;
+        created_at: string;
+        updated_at: string;
+      }
+
+      const beforeSubjectsRes = await adminPool.query<SubjectSnapshot>(
+        `SELECT id,
+                name,
+                is_active,
+                created_at::text AS created_at,
+                updated_at::text AS updated_at
+           FROM subjects`,
+      );
+      const beforeSubjectsByName = new Map(beforeSubjectsRes.rows.map((s) => [s.name, s]));
+      expect(beforeSubjectsByName.size).toBe(3);
+
+      // Seed groups:
+      // - SubjectSharedAll: B1, B2, B3
+      // - SubjectPartial: B2, B3 only
+      // - SubjectSolo: B3 only
+      type SubjectName = 'SubjectSharedAll' | 'SubjectPartial' | 'SubjectSolo';
+      const groupSpecs: Array<{
+        branchId: string;
+        subjectId: string;
+        subjectName: SubjectName;
+        groupName: string;
+        scheduleDays: 'ODD' | 'EVEN';
+        startTime: string;
+        endTime: string;
+      }> = [
+        { branchId: b1, subjectId: legacySharedAllId, subjectName: 'SubjectSharedAll', groupName: 'SharedAll B1', scheduleDays: 'ODD', startTime: '09:00', endTime: '10:30' },
+        { branchId: b2, subjectId: legacySharedAllId, subjectName: 'SubjectSharedAll', groupName: 'SharedAll B2', scheduleDays: 'ODD', startTime: '09:00', endTime: '10:30' },
+        { branchId: b3, subjectId: legacySharedAllId, subjectName: 'SubjectSharedAll', groupName: 'SharedAll B3', scheduleDays: 'ODD', startTime: '09:00', endTime: '10:30' },
+        { branchId: b2, subjectId: legacyPartialId, subjectName: 'SubjectPartial', groupName: 'Partial B2', scheduleDays: 'EVEN', startTime: '11:00', endTime: '12:30' },
+        { branchId: b3, subjectId: legacyPartialId, subjectName: 'SubjectPartial', groupName: 'Partial B3', scheduleDays: 'EVEN', startTime: '11:00', endTime: '12:30' },
+        { branchId: b3, subjectId: legacySoloId, subjectName: 'SubjectSolo', groupName: 'Solo B3', scheduleDays: 'ODD', startTime: '14:00', endTime: '15:30' },
+      ];
+
+      const groupsByKey = new Map<string, { id: string; branchId: string; subjectName: SubjectName }>();
+      for (const spec of groupSpecs) {
+        const groupId = (
+          await adminPool.query<{ id: string }>(
+            `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             RETURNING id`,
+            [spec.branchId, spec.subjectId, spec.groupName, spec.scheduleDays, spec.startTime, spec.endTime],
+          )
+        ).rows[0]!.id;
+        groupsByKey.set(`${spec.branchId}:${spec.subjectName}`, {
+          id: groupId,
+          branchId: spec.branchId,
+          subjectName: spec.subjectName,
+        });
+      }
+
+      // Seed 1 student per branch
+      const studentByBranch = new Map<string, string>();
+      for (const [idx, branchId] of [b1, b2, b3].entries()) {
+        const studentId = (
+          await adminPool.query<{ id: string }>(
+            `INSERT INTO students (branch_id, full_name) VALUES ($1, $2) RETURNING id`,
+            [branchId, `Asymmetric Student ${idx + 1}`],
+          )
+        ).rows[0]!.id;
+        studentByBranch.set(branchId, studentId);
+      }
+
+      // Seed active memberships across all 3 branches and all 3 subject categories
+      const activeSpecs: Array<{ branchId: string; subjectName: SubjectName; legacySubjectId: string }> = [
+        { branchId: b1, subjectName: 'SubjectSharedAll', legacySubjectId: legacySharedAllId },
+        { branchId: b2, subjectName: 'SubjectPartial', legacySubjectId: legacyPartialId },
+        { branchId: b3, subjectName: 'SubjectSolo', legacySubjectId: legacySoloId },
+      ];
+      for (const spec of activeSpecs) {
+        const grp = groupsByKey.get(`${spec.branchId}:${spec.subjectName}`)!;
+        await adminPool.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, now())`,
+          [spec.branchId, studentByBranch.get(spec.branchId)!, grp.id, spec.legacySubjectId],
+        );
+      }
+
+      // Seed historical (closed) memberships across split subjects in B2 and B3
+      const historicalSpecs: Array<{
+        branchId: string;
+        subjectName: SubjectName;
+        legacySubjectId: string;
+        fromDaysAgo: number;
+        toDaysAgo: number;
+      }> = [
+        { branchId: b2, subjectName: 'SubjectSharedAll', legacySubjectId: legacySharedAllId, fromDaysAgo: 45, toDaysAgo: 15 },
+        { branchId: b3, subjectName: 'SubjectPartial', legacySubjectId: legacyPartialId, fromDaysAgo: 35, toDaysAgo: 10 },
+        { branchId: b3, subjectName: 'SubjectSharedAll', legacySubjectId: legacySharedAllId, fromDaysAgo: 30, toDaysAgo: 5 },
+      ];
+      await adminPool.query(`ALTER TABLE group_memberships DISABLE TRIGGER gm_enforce_rules`);
+      for (const spec of historicalSpecs) {
+        const grp = groupsByKey.get(`${spec.branchId}:${spec.subjectName}`)!;
+        await adminPool.query(
+          `INSERT INTO group_memberships
+             (branch_id, student_id, group_id, subject_id, effective_from, effective_to, created_at)
+           VALUES (
+             $1,
+             $2,
+             $3,
+             $4,
+             now() - ($5 || ' days')::interval,
+             now() - ($6 || ' days')::interval,
+             now() - ($5 || ' days')::interval
+           )`,
+          [
+            spec.branchId,
+            studentByBranch.get(spec.branchId)!,
+            grp.id,
+            spec.legacySubjectId,
+            spec.fromDaysAgo,
+            spec.toDaysAgo,
+          ],
+        );
+      }
+      await adminPool.query(`ALTER TABLE group_memberships ENABLE TRIGGER gm_enforce_rules`);
+
+      interface MembershipRow {
+        id: string;
+        branch_id: string;
+        student_id: string;
+        group_id: string;
+        subject_id: string;
+        effective_from: string;
+        effective_to: string | null;
+        created_at: string;
+      }
+
+      const fetchMemberships = async (): Promise<Map<string, MembershipRow>> => {
+        const res = await adminPool.query<MembershipRow>(
+          `SELECT id,
+                  branch_id,
+                  student_id,
+                  group_id,
+                  subject_id,
+                  effective_from::text AS effective_from,
+                  effective_to::text AS effective_to,
+                  created_at::text AS created_at
+             FROM group_memberships
+            ORDER BY id`,
+        );
+        return new Map(res.rows.map((row) => [row.id, row]));
+      };
+
+      const beforeMemberships = await fetchMemberships();
+      expect(beforeMemberships.size).toBe(6);
+
+      // Run migration 0004 and subsequent migrations
+      const applied = await applyMigrations(adminDatabaseUrl);
+      expect(applied).toContain('0004_phase1_branch_scoped_subjects.sql');
+
+      // Verify exact subject counts and absence of unnecessary clones (3 + 2 + 1 = 6 total)
+      const afterSubjectsRes = await adminPool.query<{
+        id: string;
+        branch_id: string;
+        name: string;
+        is_active: boolean;
+        created_at: string;
+        updated_at: string;
+      }>(
+        `SELECT id,
+                branch_id,
+                name,
+                is_active,
+                created_at::text AS created_at,
+                updated_at::text AS updated_at
+           FROM subjects
+          ORDER BY name, branch_id`,
+      );
+      expect(afterSubjectsRes.rows.length).toBe(6);
+      expect(new Set(afterSubjectsRes.rows.map((s) => s.id)).size).toBe(6);
+
+      // 1. SubjectSharedAll: exactly 3 records (B1, B2, B3); primary branch retains original ID
+      const sharedAllRows = afterSubjectsRes.rows.filter((s) => s.name === 'SubjectSharedAll');
+      expect(sharedAllRows.length).toBe(3);
+      expect(new Set(sharedAllRows.map((s) => s.branch_id))).toEqual(new Set([b1, b2, b3]));
+      for (const row of sharedAllRows) {
+        if (row.branch_id === expectedPrimarySharedAll) {
+          expect(row.id).toBe(legacySharedAllId);
+        } else {
+          expect(row.id).not.toBe(legacySharedAllId);
+        }
+        expect(row.is_active).toBe(beforeSubjectsByName.get('SubjectSharedAll')!.is_active);
+        expect(row.created_at).toBe(beforeSubjectsByName.get('SubjectSharedAll')!.created_at);
+        expect(row.updated_at).toBe(beforeSubjectsByName.get('SubjectSharedAll')!.updated_at);
+      }
+
+      // 2. SubjectPartial: exactly 2 records (B2, B3 only; never cloned to B1); primary branch retains original ID
+      const partialRows = afterSubjectsRes.rows.filter((s) => s.name === 'SubjectPartial');
+      expect(partialRows.length).toBe(2);
+      expect(new Set(partialRows.map((s) => s.branch_id))).toEqual(new Set([b2, b3]));
+      expect(partialRows.some((s) => s.branch_id === b1)).toBe(false);
+      for (const row of partialRows) {
+        if (row.branch_id === expectedPrimaryPartial) {
+          expect(row.id).toBe(legacyPartialId);
+        } else {
+          expect(row.id).not.toBe(legacyPartialId);
+        }
+        expect(row.is_active).toBe(beforeSubjectsByName.get('SubjectPartial')!.is_active);
+        expect(row.created_at).toBe(beforeSubjectsByName.get('SubjectPartial')!.created_at);
+        expect(row.updated_at).toBe(beforeSubjectsByName.get('SubjectPartial')!.updated_at);
+      }
+
+      // 3. SubjectSolo: exactly 1 record (B3 only), retains original ID, is_active = false, and exact timestamps
+      const soloRows = afterSubjectsRes.rows.filter((s) => s.name === 'SubjectSolo');
+      expect(soloRows.length).toBe(1);
+      const soloRow = soloRows[0]!;
+      const beforeSolo = beforeSubjectsByName.get('SubjectSolo')!;
+      expect(soloRow.id).toBe(legacySoloId);
+      expect(soloRow.branch_id).toBe(b3);
+      expect(soloRow.is_active).toBe(false);
+      expect(soloRow.created_at).toBe(beforeSolo.created_at);
+      expect(soloRow.updated_at).toBe(beforeSolo.updated_at);
+
+      // 4. All 6 original groups remain valid and point to their own branch's specific subject
+      const subjectIdByBranchAndName = new Map<string, string>(
+        afterSubjectsRes.rows.map((s) => [`${s.branch_id}:${s.name}`, s.id]),
+      );
+      const groupsRes = await adminPool.query<{
+        id: string;
+        branch_id: string;
+        subject_id: string;
+        subject_branch_id: string;
+      }>(
+        `SELECT g.id, g.branch_id, g.subject_id, s.branch_id AS subject_branch_id
+           FROM groups g
+           JOIN subjects s ON s.id = g.subject_id`,
+      );
+      expect(groupsRes.rows.length).toBe(6);
+      const groupSubjectAfter = new Map<string, string>();
+      for (const expected of groupsByKey.values()) {
+        const actual = groupsRes.rows.find((g) => g.id === expected.id);
+        const expectedSubjectId = subjectIdByBranchAndName.get(`${expected.branchId}:${expected.subjectName}`)!;
+        expect(actual).toBeDefined();
+        expect(actual!.branch_id).toBe(expected.branchId);
+        expect(actual!.subject_branch_id).toBe(expected.branchId);
+        expect(actual!.subject_id).toBe(expectedSubjectId);
+        groupSubjectAfter.set(actual!.id, actual!.subject_id);
+      }
+
+      // 5. All active and historical memberships remain intact with updated branch-scoped subject_id
+      const afterMemberships = await fetchMemberships();
+      expect(afterMemberships.size).toBe(beforeMemberships.size);
+      expect(new Set(afterMemberships.keys())).toEqual(new Set(beforeMemberships.keys()));
+
+      let activeCount = 0;
+      let historicalCount = 0;
+      for (const [memId, before] of beforeMemberships) {
+        const after = afterMemberships.get(memId)!;
+        expect(after.id).toBe(before.id);
+        expect(after.student_id).toBe(before.student_id);
+        expect(after.group_id).toBe(before.group_id);
+        expect(after.branch_id).toBe(before.branch_id);
+        expect(after.effective_from).toBe(before.effective_from);
+        expect(after.effective_to).toBe(before.effective_to);
+        expect(after.created_at).toBe(before.created_at);
+        expect(after.subject_id).toBe(groupSubjectAfter.get(before.group_id));
+
+        if (after.effective_to === null) {
+          activeCount++;
+        } else {
+          historicalCount++;
+        }
+      }
+      expect(activeCount).toBe(3);
+      expect(historicalCount).toBe(3);
+    });
+  });
+
   it('C1.3 regression: migration 0004 preserves existing scheduled lessons during subject branch split and keeps overlap protections active', async () => {
     await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
       // Seed 2 branches deterministically ordered by UUID so nonPrimaryBranchId is split by 0004
