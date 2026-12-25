@@ -1763,6 +1763,409 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
     });
   });
 
+  it('C1.2d regression: migration 0004 enforces post-split subject, group, and membership schema integrity across 3+ branches', async () => {
+    await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      // 1. Seed 3 independent branches
+      const insertedBranches = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO branches (name)
+           VALUES ('Integrity B1'), ('Integrity B2'), ('Integrity B3')
+           RETURNING id`,
+        )
+      ).rows;
+      const sortedBranches = (
+        await adminPool.query<{ id: string }>(
+          `SELECT id FROM branches WHERE id = ANY($1::uuid[]) ORDER BY id ASC`,
+          [insertedBranches.map((r) => r.id)],
+        )
+      ).rows;
+      const branches = sortedBranches.map((r) => r.id);
+      expect(branches.length).toBe(3);
+
+      // 2. Seed 2 shared legacy subjects across all 3 branches
+      const legacyMathId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (name) VALUES ('Matematika Integrity') RETURNING id`,
+        )
+      ).rows[0]!.id;
+      const legacyHistId = (
+        await adminPool.query<{ id: string }>(
+          `INSERT INTO subjects (name) VALUES ('Tarix Integrity') RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      // 3. Seed groups (both subjects in all 3 branches) and 1 student per branch
+      const mathGroupByBranch = new Map<string, string>();
+      const histGroupByBranch = new Map<string, string>();
+      const studentByBranch = new Map<string, string>();
+
+      for (let i = 0; i < branches.length; i++) {
+        const branchId = branches[i]!;
+        const mathGroupId = (
+          await adminPool.query<{ id: string }>(
+            `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+             VALUES ($1, $2, $3, 'ODD', '09:00', '10:30') RETURNING id`,
+            [branchId, legacyMathId, `Math Integrity B${i + 1}`],
+          )
+        ).rows[0]!.id;
+        mathGroupByBranch.set(branchId, mathGroupId);
+
+        const histGroupId = (
+          await adminPool.query<{ id: string }>(
+            `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+             VALUES ($1, $2, $3, 'EVEN', '14:00', '15:30') RETURNING id`,
+            [branchId, legacyHistId, `Hist Integrity B${i + 1}`],
+          )
+        ).rows[0]!.id;
+        histGroupByBranch.set(branchId, histGroupId);
+
+        const studentId = (
+          await adminPool.query<{ id: string }>(
+            `INSERT INTO students (branch_id, full_name) VALUES ($1, $2) RETURNING id`,
+            [branchId, `Integrity Student B${i + 1}`],
+          )
+        ).rows[0]!.id;
+        studentByBranch.set(branchId, studentId);
+
+        // Active Math membership in every branch
+        await adminPool.query(
+          `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+           VALUES ($1, $2, $3, $4, now())`,
+          [branchId, studentId, mathGroupId, legacyMathId],
+        );
+      }
+
+      // Historical (closed) History memberships across all 3 branches
+      await adminPool.query(`ALTER TABLE group_memberships DISABLE TRIGGER gm_enforce_rules`);
+      for (let i = 0; i < branches.length; i++) {
+        const branchId = branches[i]!;
+        await adminPool.query(
+          `INSERT INTO group_memberships
+             (branch_id, student_id, group_id, subject_id, effective_from, effective_to, created_at)
+           VALUES ($1, $2, $3, $4, now() - interval '30 days', now() - interval '10 days', now() - interval '30 days')`,
+          [branchId, studentByBranch.get(branchId)!, histGroupByBranch.get(branchId)!, legacyHistId],
+        );
+      }
+      await adminPool.query(`ALTER TABLE group_memberships ENABLE TRIGGER gm_enforce_rules`);
+
+      interface MembershipSnapshot {
+        id: string;
+        branch_id: string;
+        student_id: string;
+        group_id: string;
+        subject_id: string;
+        effective_from: string;
+        effective_to: string | null;
+        created_at: string;
+      }
+
+      const fetchMemberships = async (): Promise<Map<string, MembershipSnapshot>> => {
+        const res = await adminPool.query<MembershipSnapshot>(
+          `SELECT id, branch_id, student_id, group_id, subject_id,
+                  effective_from::text AS effective_from,
+                  effective_to::text AS effective_to,
+                  created_at::text AS created_at
+             FROM group_memberships
+            ORDER BY id`,
+        );
+        return new Map(res.rows.map((r) => [r.id, r]));
+      };
+
+      const beforeMemberships = await fetchMemberships();
+      expect(beforeMemberships.size).toBe(6);
+
+      // 4. Execute migration 0004 and subsequent migrations
+      const applied = await applyMigrations(adminDatabaseUrl);
+      expect(applied).toContain('0004_phase1_branch_scoped_subjects.sql');
+
+      // Map split subjects per branch
+      const subjectsRes = await adminPool.query<{ id: string; branch_id: string; name: string }>(
+        `SELECT id, branch_id, name FROM subjects`,
+      );
+      expect(subjectsRes.rows.length).toBe(6);
+      const mathSubjectByBranch = new Map<string, string>();
+      const histSubjectByBranch = new Map<string, string>();
+      for (const s of subjectsRes.rows) {
+        if (s.name === 'Matematika Integrity') mathSubjectByBranch.set(s.branch_id, s.id);
+        if (s.name === 'Tarix Integrity') histSubjectByBranch.set(s.branch_id, s.id);
+      }
+
+      // ============================================================
+      // A. Subject ownership: catalog metadata + behavioral checks
+      // ============================================================
+
+      // subjects.branch_id NOT NULL (catalog + 23502 behavioral check)
+      const colNullability = await adminPool.query<{ is_nullable: string }>(
+        `SELECT is_nullable
+           FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'subjects'
+            AND column_name = 'branch_id'`,
+      );
+      expect(colNullability.rows).toEqual([{ is_nullable: 'NO' }]);
+
+      await expect(
+        adminPool.query(`INSERT INTO subjects (branch_id, name) VALUES (NULL, 'Null Branch Subject')`),
+      ).rejects.toMatchObject({ code: '23502', column: 'branch_id' });
+
+      // Legacy subjects_name_key removed; new unique constraints validated
+      const legacyKeyCheck = await adminPool.query<{ conname: string }>(
+        `SELECT conname FROM pg_constraint WHERE conname = 'subjects_name_key'`,
+      );
+      expect(legacyKeyCheck.rowCount).toBe(0);
+
+      const subjectConstraints = await adminPool.query<{ conname: string; convalidated: boolean }>(
+        `SELECT conname, convalidated
+           FROM pg_constraint
+          WHERE conname IN ('subjects_branch_name_unique', 'subjects_branch_id_unique')
+          ORDER BY conname`,
+      );
+      expect(subjectConstraints.rows).toEqual([
+        { conname: 'subjects_branch_id_unique', convalidated: true },
+        { conname: 'subjects_branch_name_unique', convalidated: true },
+      ]);
+
+      // idx_subjects_branch_id exists
+      const idxCheck = await adminPool.query<{ indexname: string }>(
+        `SELECT indexname
+           FROM pg_indexes
+          WHERE schemaname = 'public'
+            AND tablename = 'subjects'
+            AND indexname = 'idx_subjects_branch_id'`,
+      );
+      expect(idxCheck.rows).toEqual([{ indexname: 'idx_subjects_branch_id' }]);
+
+      // subjects_immutable_branch and subjects_no_delete triggers enabled
+      const subjectTriggers = await adminPool.query<{ tgname: string; tgenabled: string }>(
+        `SELECT tgname, tgenabled
+           FROM pg_trigger
+          WHERE tgrelid = 'subjects'::regclass
+            AND tgname IN ('subjects_immutable_branch', 'subjects_no_delete')
+            AND NOT tgisinternal
+          ORDER BY tgname`,
+      );
+      expect(subjectTriggers.rows).toEqual([
+        { tgname: 'subjects_immutable_branch', tgenabled: 'O' },
+        { tgname: 'subjects_no_delete', tgenabled: 'O' },
+      ]);
+
+      // Behavioral checks across ALL 3 branches
+      for (let i = 0; i < branches.length; i++) {
+        const branchId = branches[i]!;
+        const otherBranchId = branches[(i + 1) % branches.length]!;
+        const branchMathSubjectId = mathSubjectByBranch.get(branchId)!;
+
+        // Subject branch ownership cannot be changed (55000)
+        await expect(
+          adminPool.query(`UPDATE subjects SET branch_id = $1 WHERE id = $2`, [
+            otherBranchId,
+            branchMathSubjectId,
+          ]),
+        ).rejects.toMatchObject({
+          code: '55000',
+          message: expect.stringMatching(/subjects\.branch_id is immutable/i),
+        });
+
+        // Subject deletion is rejected (55000)
+        await expect(
+          adminPool.query(`DELETE FROM subjects WHERE id = $1`, [branchMathSubjectId]),
+        ).rejects.toMatchObject({
+          code: '55000',
+          message: expect.stringMatching(/DELETE is prohibited on subjects/i),
+        });
+
+        // Duplicate subject name within the same branch is rejected (23505)
+        await expect(
+          adminPool.query(`INSERT INTO subjects (branch_id, name) VALUES ($1, 'Matematika Integrity')`, [
+            branchId,
+          ]),
+        ).rejects.toMatchObject({
+          code: '23505',
+          constraint: 'subjects_branch_name_unique',
+        });
+
+        // Identical subject name across different branches is permitted
+        const sharedNameRes = await adminPool.query<{ id: string; branch_id: string }>(
+          `INSERT INTO subjects (branch_id, name) VALUES ($1, 'Informatika Shared') RETURNING id, branch_id`,
+          [branchId],
+        );
+        expect(sharedNameRes.rows[0]!.branch_id).toBe(branchId);
+      }
+
+      // ============================================================
+      // B. Group integrity: catalog metadata + behavioral checks
+      // ============================================================
+
+      const groupTriggers = await adminPool.query<{ tgname: string; tgenabled: string }>(
+        `SELECT tgname, tgenabled
+           FROM pg_trigger
+          WHERE tgrelid = 'groups'::regclass
+            AND tgname IN ('groups_immutable_fields', 'groups_no_delete')
+            AND NOT tgisinternal
+          ORDER BY tgname`,
+      );
+      expect(groupTriggers.rows).toEqual([
+        { tgname: 'groups_immutable_fields', tgenabled: 'O' },
+        { tgname: 'groups_no_delete', tgenabled: 'O' },
+      ]);
+
+      const groupFkCheck = await adminPool.query<{ conname: string; convalidated: boolean }>(
+        `SELECT conname, convalidated
+           FROM pg_constraint
+          WHERE conname = 'groups_same_branch_subject_fk'`,
+      );
+      expect(groupFkCheck.rows).toEqual([
+        { conname: 'groups_same_branch_subject_fk', convalidated: true },
+      ]);
+
+      const newSameBranchMathGroupByBranch = new Map<string, string>();
+      for (let i = 0; i < branches.length; i++) {
+        const branchId = branches[i]!;
+        const otherBranchId = branches[(i + 1) % branches.length]!;
+        const groupId = mathGroupByBranch.get(branchId)!;
+        const ownMathSubjectId = mathSubjectByBranch.get(branchId)!;
+        const ownHistSubjectId = histSubjectByBranch.get(branchId)!;
+
+        // Group deletion is rejected (55000)
+        await expect(
+          adminPool.query(`DELETE FROM groups WHERE id = $1`, [groupId]),
+        ).rejects.toMatchObject({
+          code: '55000',
+          message: expect.stringMatching(/DELETE is prohibited on groups/i),
+        });
+
+        // Group subject_id mutation is rejected (55000)
+        await expect(
+          adminPool.query(`UPDATE groups SET subject_id = $1 WHERE id = $2`, [
+            ownHistSubjectId,
+            groupId,
+          ]),
+        ).rejects.toMatchObject({
+          code: '55000',
+          message: expect.stringMatching(/groups\.subject_id is immutable/i),
+        });
+
+        // Group branch_id mutation is rejected (55000)
+        await expect(
+          adminPool.query(`UPDATE groups SET branch_id = $1 WHERE id = $2`, [
+            otherBranchId,
+            groupId,
+          ]),
+        ).rejects.toMatchObject({
+          code: '55000',
+          message: expect.stringMatching(/groups\.branch_id is immutable/i),
+        });
+
+        // Cross-branch group/subject creation is rejected against every other branch (23503)
+        for (let j = 0; j < branches.length; j++) {
+          if (i === j) continue;
+          const foreignBranchId = branches[j]!;
+          const foreignSubjectId = mathSubjectByBranch.get(foreignBranchId)!;
+          await expect(
+            adminPool.query(
+              `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+               VALUES ($1, $2, 'Cross-Branch Group', 'ODD', '11:00', '12:30')`,
+              [branchId, foreignSubjectId],
+            ),
+          ).rejects.toMatchObject({
+            code: '23503',
+            constraint: 'groups_same_branch_subject_fk',
+          });
+        }
+
+        // Valid same-branch group creation remains possible
+        const createdGroup = (
+          await adminPool.query<{ id: string; branch_id: string; subject_id: string }>(
+            `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+             VALUES ($1, $2, $3, 'EVEN', '16:00', '17:30')
+             RETURNING id, branch_id, subject_id`,
+            [branchId, ownMathSubjectId, `Math Integrity B${i + 1}-2`],
+          )
+        ).rows[0]!;
+        expect(createdGroup.branch_id).toBe(branchId);
+        expect(createdGroup.subject_id).toBe(ownMathSubjectId);
+        newSameBranchMathGroupByBranch.set(branchId, createdGroup.id);
+      }
+
+      // ============================================================
+      // C. Membership integrity: catalog + 3-branch behavioral checks
+      // ============================================================
+
+      const membershipConstraints = await adminPool.query<{ conname: string; convalidated: boolean }>(
+        `SELECT conname, convalidated
+           FROM pg_constraint
+          WHERE conname IN (
+            'gm_one_group_per_subject_per_student',
+            'gm_group_same_branch_subject_fk'
+          )
+          ORDER BY conname`,
+      );
+      expect(membershipConstraints.rows).toEqual([
+        { conname: 'gm_group_same_branch_subject_fk', convalidated: true },
+        { conname: 'gm_one_group_per_subject_per_student', convalidated: true },
+      ]);
+
+      // Existing active and historical memberships across all 3 branches remain intact
+      const afterMemberships = await fetchMemberships();
+      expect(afterMemberships.size).toBe(beforeMemberships.size);
+      expect(new Set(afterMemberships.keys())).toEqual(new Set(beforeMemberships.keys()));
+      for (const [memId, before] of beforeMemberships) {
+        const after = afterMemberships.get(memId)!;
+        const expectedSubjectId =
+          before.group_id === mathGroupByBranch.get(before.branch_id)
+            ? mathSubjectByBranch.get(before.branch_id)!
+            : histSubjectByBranch.get(before.branch_id)!;
+        expect(after).toEqual({ ...before, subject_id: expectedSubjectId });
+      }
+
+      for (let i = 0; i < branches.length; i++) {
+        const branchId = branches[i]!;
+        const otherBranchId = branches[(i + 1) % branches.length]!;
+        const studentId = studentByBranch.get(branchId)!;
+        const ownMathSubjectId = mathSubjectByBranch.get(branchId)!;
+        const secondOwnMathGroupId = newSameBranchMathGroupByBranch.get(branchId)!;
+        const foreignMathSubjectId = mathSubjectByBranch.get(otherBranchId)!;
+        const foreignMathGroupId = mathGroupByBranch.get(otherBranchId)!;
+
+        // Duplicate same-subject active membership is rejected on the split subject (23P01)
+        await expect(
+          adminPool.query(
+            `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+             VALUES ($1, $2, $3, $4, now())`,
+            [branchId, studentId, secondOwnMathGroupId, ownMathSubjectId],
+          ),
+        ).rejects.toMatchObject({
+          code: '23P01',
+          constraint: 'gm_one_group_per_subject_per_student',
+        });
+
+        // Cross-branch subject_id on membership is rejected (23503)
+        await expect(
+          adminPool.query(
+            `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+             VALUES ($1, $2, $3, $4, now())`,
+            [branchId, studentId, secondOwnMathGroupId, foreignMathSubjectId],
+          ),
+        ).rejects.toMatchObject({
+          code: '23503',
+          constraint: 'gm_group_same_branch_subject_fk',
+        });
+
+        // Cross-branch group/student membership is rejected (23503)
+        await expect(
+          adminPool.query(
+            `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+             VALUES ($1, $2, $3, $4, now())`,
+            [otherBranchId, studentId, foreignMathGroupId, foreignMathSubjectId],
+          ),
+        ).rejects.toMatchObject({
+          code: '23503',
+          constraint: 'gm_student_same_branch_fk',
+        });
+      }
+    });
+  });
+
   it('C1.3 regression: migration 0004 preserves existing scheduled lessons during subject branch split and keeps overlap protections active', async () => {
     await withTempPgAtMigration('0003_phase1_rbac_and_teacher_branch.sql', async ({ adminPool, adminDatabaseUrl }) => {
       // Seed 2 branches deterministically ordered by UUID so nonPrimaryBranchId is split by 0004
