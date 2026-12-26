@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
+import { sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { createFirstSystemAdmin } from '../src/cli/create-admin.js';
-import { loadEnv } from '../src/config/env.js';
+import { loadEnv, type AppEnv } from '../src/config/env.js';
+import type { DbClient } from '../src/db/client.js';
 import * as auditService from '../src/modules/audit/audit.service.js';
 import { startPgTestContext, type PgTestContext } from './helpers/pg-test-env.js';
 
@@ -26,6 +28,7 @@ function tashkentDateFor(date: Date): string {
 describe('EduCore — Attendance Backend API (Real PostgreSQL 16)', () => {
   let pgCtx: PgTestContext;
   let app: FastifyInstance;
+  let appEnv: AppEnv;
 
   const sysAdminEmail = 'sysadmin.att@educore.uz';
   const sysAdminPassword = randomPassword();
@@ -47,7 +50,6 @@ describe('EduCore — Attendance Backend API (Real PostgreSQL 16)', () => {
   let branchAId = '';
   let branchBId = '';
   let subjectAId = '';
-  let subjectBId = '';
   let teacherAssignedId = '';
   let teacherExpiredId = '';
   let branchAdminAId = '';
@@ -185,7 +187,7 @@ describe('EduCore — Attendance Backend API (Real PostgreSQL 16)', () => {
 
   beforeAll(async () => {
     pgCtx = await startPgTestContext();
-    const env = loadEnv({
+    appEnv = loadEnv({
       NODE_ENV: 'test',
       DATABASE_URL: pgCtx.appDatabaseUrl,
       ADMIN_DATABASE_URL: pgCtx.adminDatabaseUrl,
@@ -196,7 +198,7 @@ describe('EduCore — Attendance Backend API (Real PostgreSQL 16)', () => {
       LOGIN_RATE_LIMIT_WINDOW_MS: '60000',
     });
 
-    app = await buildApp({ db: pgCtx.appConn.db, env, logger: false });
+    app = await buildApp({ db: pgCtx.appConn.db, env: appEnv, logger: false });
 
     await createFirstSystemAdmin(pgCtx.appConn.db, {
       email: sysAdminEmail,
@@ -324,14 +326,6 @@ describe('EduCore — Attendance Backend API (Real PostgreSQL 16)', () => {
       payload: { branchId: branchAId, name: 'Matematika' },
     });
     subjectAId = subjARes.json().subject.id;
-
-    const subjBRes = await app.inject({
-      method: 'POST',
-      url: '/api/subjects',
-      headers: { origin: ALLOWED_ORIGIN, cookie: sysCookie },
-      payload: { branchId: branchBId, name: 'Ingliz tili' },
-    });
-    subjectBId = subjBRes.json().subject.id;
   });
 
   afterAll(async () => {
@@ -978,5 +972,358 @@ describe('EduCore — Attendance Backend API (Real PostgreSQL 16)', () => {
       [lessonId],
     );
     expect(rows.rowCount).toBe(3);
+  });
+
+  it('normalizes uppercase and mixed-case UUIDs canonically for duplicate detection, updates, and lock ordering', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const groupId = await createGroup(baACookie, subjectAId, 'UUID Case Group');
+    const s1 = await createStudent(baACookie, 'UUID Student 1');
+    const s2 = await createStudent(baACookie, 'UUID Student 2');
+
+    const now = Date.now();
+    for (const sid of [s1, s2]) {
+      await seedMembership({
+        branchId: branchAId,
+        studentId: sid,
+        groupId,
+        subjectId: subjectAId,
+        effectiveFrom: new Date(now - 2 * 60 * 60 * 1000),
+      });
+    }
+
+    const lessonId = await seedLesson({
+      groupId,
+      scheduledStartAt: new Date(now - 30 * 60 * 1000),
+      scheduledEndAt: new Date(now + 60 * 60 * 1000),
+    });
+
+    const toMixedCase = (uuid: string): string =>
+      uuid
+        .split('')
+        .map((ch, idx) => (idx % 2 === 0 ? ch.toUpperCase() : ch.toLowerCase()))
+        .join('');
+
+    const s1Lower = s1.toLowerCase();
+    const s1Upper = s1.toUpperCase();
+    const s1Mixed = toMixedCase(s1);
+    const s2Upper = s2.toUpperCase();
+
+    // 1. Same UUID supplied twice with different casing -> 400 VALIDATION_ERROR
+    const mixedDupRes = await app.inject({
+      method: 'PUT',
+      url: `/api/lessons/${lessonId}/attendance`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        entries: [
+          { studentId: s1Lower, status: 'PRESENT' },
+          { studentId: s1Upper, status: 'ABSENT' },
+        ],
+      },
+    });
+    expect(mixedDupRes.statusCode).toBe(400);
+    expect(mixedDupRes.json().error).toBe('VALIDATION_ERROR');
+
+    // 2. Lowercase UUID inserts cleanly
+    const insertRes = await app.inject({
+      method: 'PUT',
+      url: `/api/lessons/${lessonId}/attendance`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        entries: [{ studentId: s1Lower, status: 'PRESENT' }],
+      },
+    });
+    expect(insertRes.statusCode).toBe(200);
+    expect(insertRes.json().recordedCount).toBe(1);
+    const insertedId = insertRes.json().items[0].id as string;
+
+    // 3. Uppercase representation of existing UUID updates the SAME row (no duplicate INSERT)
+    const upperUpdateRes = await app.inject({
+      method: 'PUT',
+      url: `/api/lessons/${lessonId.toUpperCase()}/attendance`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        entries: [{ studentId: s1Upper, status: 'LATE' }],
+      },
+    });
+    expect(upperUpdateRes.statusCode).toBe(200);
+    expect(upperUpdateRes.json().recordedCount).toBe(0);
+    expect(upperUpdateRes.json().updatedCount).toBe(1);
+    expect(upperUpdateRes.json().items[0].id).toBe(insertedId);
+    expect(upperUpdateRes.json().items[0].studentId).toBe(s1Lower);
+
+    // 4. Mixed-case representation with same status is a true no-op
+    const mixedNoopRes = await app.inject({
+      method: 'PUT',
+      url: `/api/lessons/${lessonId}/attendance`,
+      headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+      payload: {
+        entries: [{ studentId: s1Mixed, status: 'LATE' }],
+      },
+    });
+    expect(mixedNoopRes.statusCode).toBe(200);
+    expect(mixedNoopRes.json().recordedCount).toBe(0);
+    expect(mixedNoopRes.json().updatedCount).toBe(0);
+    expect(mixedNoopRes.json().unchangedCount).toBe(1);
+
+    // 5. Mixed-case + uppercase concurrent writes resolve deterministically with canonical lock order
+    const [c1, c2] = await Promise.all([
+      app.inject({
+        method: 'PUT',
+        url: `/api/lessons/${lessonId}/attendance`,
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          entries: [
+            { studentId: s1Mixed, status: 'PRESENT' },
+            { studentId: s2Upper, status: 'ABSENT' },
+          ],
+        },
+      }),
+      app.inject({
+        method: 'PUT',
+        url: `/api/lessons/${lessonId}/attendance`,
+        headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+        payload: {
+          entries: [
+            { studentId: s2.toLowerCase(), status: 'EXCUSED' },
+            { studentId: s1Upper, status: 'PRESENT' },
+          ],
+        },
+      }),
+    ]);
+    expect(c1.statusCode).toBe(200);
+    expect(c2.statusCode).toBe(200);
+
+    const dbRows = await pgCtx.adminPool.query<{ id: string }>(
+      'SELECT id FROM attendance WHERE lesson_id = $1',
+      [lessonId],
+    );
+    expect(dbRows.rowCount).toBe(2);
+  });
+
+  it('preserves PostgreSQL microsecond timestamp precision and GET/PUT agreement across exact boundaries', async () => {
+    const baACookie = await loginAs(branchAdminAEmail, branchAdminAPassword);
+    const now = Date.now();
+
+    // Create isolated (group, student) pairs so exact-boundary lessons around now()
+    // never collide on group or student lesson-overlap constraints.
+    const createCaseFixtures = async (label: string) => {
+      const gId = await createGroup(baACookie, subjectAId, `Microsecond ${label}`);
+      const sId = await createStudent(baACookie, `Microsecond Student ${label}`);
+      await seedMembership({
+        branchId: branchAId,
+        studentId: sId,
+        groupId: gId,
+        subjectId: subjectAId,
+        effectiveFrom: new Date(now - 72 * 60 * 60 * 1000),
+      });
+      return { gId, sId };
+    };
+
+    const fBeforeStart = await createCaseFixtures('BeforeStart');
+    const fExactStart = await createCaseFixtures('ExactStart');
+    const fAfterStart = await createCaseFixtures('AfterStart');
+    const fBeforeLock = await createCaseFixtures('BeforeLock');
+    const fExactLock = await createCaseFixtures('ExactLock');
+    const fAfterLock = await createCaseFixtures('AfterLock');
+    const fCompleted = await createCaseFixtures('Completed');
+
+    // Run inside a single PostgreSQL transaction so now() (transaction_timestamp()) is frozen
+    // to the exact microsecond for all lesson inserts, GET requests, and PUT (SAVEPOINT) requests.
+    await pgCtx.appConn.db.transaction(async (tx) => {
+      const pinnedApp = await buildApp({
+        db: tx as unknown as DbClient,
+        env: appEnv,
+        logger: false,
+      });
+
+      const insertRelativeLesson = async (
+        targetGroupId: string,
+        startOffsetSql: string,
+        endOffsetSql: string,
+        status: 'SCHEDULED' | 'COMPLETED' = 'SCHEDULED',
+      ): Promise<string> => {
+        const res = await tx.execute<{ id: string }>(sql`
+          INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at, status)
+          VALUES (
+            ${targetGroupId}::uuid,
+            ((now() + ${sql.raw(startOffsetSql)}) AT TIME ZONE 'Asia/Tashkent')::date,
+            now() + ${sql.raw(startOffsetSql)},
+            now() + ${sql.raw(endOffsetSql)},
+            ${status}::lesson_status
+          )
+          RETURNING id
+        `);
+        return res.rows[0]!.id;
+      };
+
+      try {
+        // 1. now() is 1 microsecond BEFORE scheduled_start_at (same millisecond)
+        const justBeforeStartId = await insertRelativeLesson(
+          fBeforeStart.gId,
+          "INTERVAL '1 microsecond'",
+          "INTERVAL '1 hour'",
+        );
+        const beforeStartGet = await pinnedApp.inject({
+          method: 'GET',
+          url: `/api/lessons/${justBeforeStartId}/attendance`,
+          headers: { cookie: baACookie },
+        });
+        expect(beforeStartGet.statusCode).toBe(200);
+        expect(beforeStartGet.json().isWindowOpen).toBe(false);
+        expect(beforeStartGet.json().isEditable).toBe(false);
+
+        const beforeStartPut = await pinnedApp.inject({
+          method: 'PUT',
+          url: `/api/lessons/${justBeforeStartId}/attendance`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { entries: [{ studentId: fBeforeStart.sId, status: 'PRESENT' }] },
+        });
+        expect(beforeStartPut.statusCode).toBe(409);
+        expect(beforeStartPut.json().error).toBe('ATTENDANCE_WINDOW_NOT_OPEN');
+
+        // 2. Exact scheduled_start_at == now()
+        const exactStartId = await insertRelativeLesson(
+          fExactStart.gId,
+          "INTERVAL '0 microseconds'",
+          "INTERVAL '1 hour'",
+        );
+        const exactStartGet = await pinnedApp.inject({
+          method: 'GET',
+          url: `/api/lessons/${exactStartId}/attendance`,
+          headers: { cookie: baACookie },
+        });
+        expect(exactStartGet.statusCode).toBe(200);
+        expect(exactStartGet.json().isWindowOpen).toBe(true);
+        expect(exactStartGet.json().isEditable).toBe(true);
+
+        const exactStartPut = await pinnedApp.inject({
+          method: 'PUT',
+          url: `/api/lessons/${exactStartId}/attendance`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { entries: [{ studentId: fExactStart.sId, status: 'PRESENT' }] },
+        });
+        expect(exactStartPut.statusCode).toBe(200);
+
+        // 3. now() is 1 microsecond AFTER scheduled_start_at (same millisecond)
+        const justAfterStartId = await insertRelativeLesson(
+          fAfterStart.gId,
+          "INTERVAL '-1 microsecond'",
+          "INTERVAL '50 minutes'",
+        );
+        const afterStartGet = await pinnedApp.inject({
+          method: 'GET',
+          url: `/api/lessons/${justAfterStartId}/attendance`,
+          headers: { cookie: baACookie },
+        });
+        expect(afterStartGet.statusCode).toBe(200);
+        expect(afterStartGet.json().isWindowOpen).toBe(true);
+        expect(afterStartGet.json().isEditable).toBe(true);
+
+        const afterStartPut = await pinnedApp.inject({
+          method: 'PUT',
+          url: `/api/lessons/${justAfterStartId}/attendance`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { entries: [{ studentId: fAfterStart.sId, status: 'LATE' }] },
+        });
+        expect(afterStartPut.statusCode).toBe(200);
+
+        // 4. now() is 1 microsecond BEFORE lock deadline (scheduled_end_at + 24h)
+        const justBeforeLockId = await insertRelativeLesson(
+          fBeforeLock.gId,
+          "INTERVAL '-25 hours'",
+          "INTERVAL '-24 hours' + INTERVAL '1 microsecond'",
+        );
+        const beforeLockGet = await pinnedApp.inject({
+          method: 'GET',
+          url: `/api/lessons/${justBeforeLockId}/attendance`,
+          headers: { cookie: baACookie },
+        });
+        expect(beforeLockGet.statusCode).toBe(200);
+        expect(beforeLockGet.json().isWindowOpen).toBe(true);
+        expect(beforeLockGet.json().isEditable).toBe(true);
+
+        const beforeLockPut = await pinnedApp.inject({
+          method: 'PUT',
+          url: `/api/lessons/${justBeforeLockId}/attendance`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { entries: [{ studentId: fBeforeLock.sId, status: 'PRESENT' }] },
+        });
+        expect(beforeLockPut.statusCode).toBe(200);
+
+        // 5. Exact lock deadline: now() == scheduled_end_at + 24 hours
+        const exactLockId = await insertRelativeLesson(
+          fExactLock.gId,
+          "INTERVAL '-26 hours'",
+          "INTERVAL '-24 hours'",
+        );
+        const exactLockGet = await pinnedApp.inject({
+          method: 'GET',
+          url: `/api/lessons/${exactLockId}/attendance`,
+          headers: { cookie: baACookie },
+        });
+        expect(exactLockGet.statusCode).toBe(200);
+        expect(exactLockGet.json().isWindowOpen).toBe(false);
+        expect(exactLockGet.json().isEditable).toBe(false);
+
+        const exactLockPut = await pinnedApp.inject({
+          method: 'PUT',
+          url: `/api/lessons/${exactLockId}/attendance`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { entries: [{ studentId: fExactLock.sId, status: 'PRESENT' }] },
+        });
+        expect(exactLockPut.statusCode).toBe(409);
+        expect(exactLockPut.json().error).toBe('ATTENDANCE_LOCKED');
+
+        // 6. now() is 1 microsecond AFTER lock deadline
+        const justAfterLockId = await insertRelativeLesson(
+          fAfterLock.gId,
+          "INTERVAL '-27 hours'",
+          "INTERVAL '-24 hours' - INTERVAL '1 microsecond'",
+        );
+        const afterLockGet = await pinnedApp.inject({
+          method: 'GET',
+          url: `/api/lessons/${justAfterLockId}/attendance`,
+          headers: { cookie: baACookie },
+        });
+        expect(afterLockGet.statusCode).toBe(200);
+        expect(afterLockGet.json().isWindowOpen).toBe(false);
+        expect(afterLockGet.json().isEditable).toBe(false);
+
+        const afterLockPut = await pinnedApp.inject({
+          method: 'PUT',
+          url: `/api/lessons/${justAfterLockId}/attendance`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { entries: [{ studentId: fAfterLock.sId, status: 'PRESENT' }] },
+        });
+        expect(afterLockPut.statusCode).toBe(409);
+        expect(afterLockPut.json().error).toBe('ATTENDANCE_LOCKED');
+
+        // 7. COMPLETED lesson within the allowed window remains open and editable
+        const completedOpenId = await insertRelativeLesson(
+          fCompleted.gId,
+          "INTERVAL '-4 hours'",
+          "INTERVAL '-3 hours'",
+          'COMPLETED',
+        );
+        const completedGet = await pinnedApp.inject({
+          method: 'GET',
+          url: `/api/lessons/${completedOpenId}/attendance`,
+          headers: { cookie: baACookie },
+        });
+        expect(completedGet.statusCode).toBe(200);
+        expect(completedGet.json().isWindowOpen).toBe(true);
+        expect(completedGet.json().isEditable).toBe(true);
+
+        const completedPut = await pinnedApp.inject({
+          method: 'PUT',
+          url: `/api/lessons/${completedOpenId}/attendance`,
+          headers: { origin: ALLOWED_ORIGIN, cookie: baACookie },
+          payload: { entries: [{ studentId: fCompleted.sId, status: 'EXCUSED' }] },
+        });
+        expect(completedPut.statusCode).toBe(200);
+      } finally {
+        await pinnedApp.close();
+      }
+    });
   });
 });

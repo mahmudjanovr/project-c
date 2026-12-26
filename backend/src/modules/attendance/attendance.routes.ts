@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
@@ -15,15 +15,19 @@ import {
 import { writeAuditLog } from '../audit/audit.service.js';
 import { requireAuth, requireRoles } from '../auth/auth.middleware.js';
 
-const LOCK_WINDOW_MS = 24 * 60 * 60 * 1000;
-
 const idParamSchema = z.object({
-  id: z.string().uuid(),
+  id: z
+    .string()
+    .uuid()
+    .transform((value) => value.toLowerCase()),
 });
 
 const attendanceEntrySchema = z
   .object({
-    studentId: z.string().uuid(),
+    studentId: z
+      .string()
+      .uuid()
+      .transform((value) => value.toLowerCase()),
     status: z.enum(ATTENDANCE_STATUSES),
   })
   .strict();
@@ -137,7 +141,8 @@ export async function registerAttendanceRoutes(app: FastifyInstance): Promise<vo
           scheduledStartAt: lessons.scheduledStartAt,
           scheduledEndAt: lessons.scheduledEndAt,
           status: lessons.status,
-          dbNow: sql<Date | string>`now()`,
+          lockDeadline: sql<Date | string>`(${lessons.scheduledEndAt} + INTERVAL '24 hours')`,
+          isWindowOpen: sql<boolean>`(${lessons.status} NOT IN ('CANCELLED', 'RESCHEDULED') AND now() >= ${lessons.scheduledStartAt} AND now() < ${lessons.scheduledEndAt} + INTERVAL '24 hours')`,
         })
         .from(lessons)
         .innerJoin(groups, eq(lessons.groupId, groups.id))
@@ -151,8 +156,6 @@ export async function registerAttendanceRoutes(app: FastifyInstance): Promise<vo
           message: 'Dars topilmadi.',
         });
       }
-
-      const dbNow = new Date(found.dbNow);
 
       if (actor.role === 'BRANCH_ADMIN') {
         if (found.branchId !== actor.branchId) {
@@ -176,10 +179,10 @@ export async function registerAttendanceRoutes(app: FastifyInstance): Promise<vo
             and(
               eq(groupTeacherAssignments.groupId, found.groupId),
               eq(groupTeacherAssignments.teacherId, actor.id),
-              lte(groupTeacherAssignments.effectiveFrom, dbNow),
+              sql`${groupTeacherAssignments.effectiveFrom} <= now()`,
               or(
                 isNull(groupTeacherAssignments.effectiveTo),
-                gt(groupTeacherAssignments.effectiveTo, dbNow),
+                sql`${groupTeacherAssignments.effectiveTo} > now()`,
               ),
             ),
           )
@@ -204,13 +207,19 @@ export async function registerAttendanceRoutes(app: FastifyInstance): Promise<vo
         created_at: Date | string | null;
         updated_at: Date | string | null;
       }>(sql`
-        WITH eligible_students AS (
+        WITH target_lesson AS (
+          SELECT id, group_id, scheduled_start_at, scheduled_end_at
+          FROM lessons
+          WHERE id = ${found.lessonId}::uuid
+        ),
+        eligible_students AS (
           SELECT DISTINCT gm.student_id
-          FROM group_memberships gm
-          WHERE gm.group_id = ${found.groupId}::uuid
-            AND gm.branch_id = ${found.branchId}::uuid
-            AND tstzrange(gm.effective_from, COALESCE(gm.effective_to, 'infinity'::timestamptz), '[)')
-                && tstzrange(${found.scheduledStartAt.toISOString()}::timestamptz, ${found.scheduledEndAt.toISOString()}::timestamptz, '[)')
+          FROM target_lesson tl
+          JOIN group_memberships gm
+            ON gm.group_id = tl.group_id
+           AND gm.branch_id = ${found.branchId}::uuid
+          WHERE tstzrange(gm.effective_from, COALESCE(gm.effective_to, 'infinity'::timestamptz), '[)')
+                && tstzrange(tl.scheduled_start_at, tl.scheduled_end_at, '[)')
         )
         SELECT
           s.id AS student_id,
@@ -230,12 +239,8 @@ export async function registerAttendanceRoutes(app: FastifyInstance): Promise<vo
         ORDER BY s.full_name ASC, s.id ASC
       `);
 
-      const lockDeadline = new Date(found.scheduledEndAt.getTime() + LOCK_WINDOW_MS);
-      const isWindowOpen =
-        found.status !== 'CANCELLED' &&
-        found.status !== 'RESCHEDULED' &&
-        dbNow.getTime() >= found.scheduledStartAt.getTime() &&
-        dbNow.getTime() < lockDeadline.getTime();
+      const lockDeadline = new Date(found.lockDeadline);
+      const isWindowOpen = Boolean(found.isWindowOpen);
       const isEditable =
         isWindowOpen && (actor.role === 'BRANCH_ADMIN' || actor.role === 'TEACHER');
 
@@ -327,16 +332,15 @@ export async function registerAttendanceRoutes(app: FastifyInstance): Promise<vo
             sql`SELECT pg_advisory_xact_lock(1003, hashtext(${initial.groupId}::text))`,
           );
 
-          // Re-read lesson, group, and DB clock inside transaction under lock 1003
+          // Re-read lesson, group, and exact SQL window flags inside transaction under lock 1003
           const currentRows = await tx
             .select({
               lessonId: lessons.id,
               groupId: lessons.groupId,
               branchId: groups.branchId,
-              scheduledStartAt: lessons.scheduledStartAt,
-              scheduledEndAt: lessons.scheduledEndAt,
               status: lessons.status,
-              dbNow: sql<Date | string>`now()`,
+              isBeforeStart: sql<boolean>`(now() < ${lessons.scheduledStartAt})`,
+              isLocked: sql<boolean>`(now() >= ${lessons.scheduledEndAt} + INTERVAL '24 hours')`,
             })
             .from(lessons)
             .innerJoin(groups, eq(lessons.groupId, groups.id))
@@ -347,8 +351,6 @@ export async function registerAttendanceRoutes(app: FastifyInstance): Promise<vo
           if (!current) {
             throw new AttendanceDomainError(404, 'NOT_FOUND', 'Dars topilmadi.');
           }
-
-          const dbNow = new Date(current.dbNow);
 
           // Revalidate actor role, active status, and branch inside transaction
           const actorRows = await tx
@@ -395,10 +397,10 @@ export async function registerAttendanceRoutes(app: FastifyInstance): Promise<vo
                 and(
                   eq(groupTeacherAssignments.groupId, current.groupId),
                   eq(groupTeacherAssignments.teacherId, freshActor.id),
-                  lte(groupTeacherAssignments.effectiveFrom, dbNow),
+                  sql`${groupTeacherAssignments.effectiveFrom} <= now()`,
                   or(
                     isNull(groupTeacherAssignments.effectiveTo),
-                    gt(groupTeacherAssignments.effectiveTo, dbNow),
+                    sql`${groupTeacherAssignments.effectiveTo} > now()`,
                   ),
                 ),
               )
@@ -413,7 +415,7 @@ export async function registerAttendanceRoutes(app: FastifyInstance): Promise<vo
             }
           }
 
-          // Revalidate lesson status and attendance time window using DB time
+          // Revalidate lesson status and attendance time window using exact PostgreSQL timestamps
           if (current.status === 'CANCELLED' || current.status === 'RESCHEDULED') {
             throw new AttendanceDomainError(
               409,
@@ -422,7 +424,7 @@ export async function registerAttendanceRoutes(app: FastifyInstance): Promise<vo
             );
           }
 
-          if (dbNow.getTime() < current.scheduledStartAt.getTime()) {
+          if (current.isBeforeStart) {
             throw new AttendanceDomainError(
               409,
               'ATTENDANCE_WINDOW_NOT_OPEN',
@@ -430,8 +432,7 @@ export async function registerAttendanceRoutes(app: FastifyInstance): Promise<vo
             );
           }
 
-          const lockDeadline = new Date(current.scheduledEndAt.getTime() + LOCK_WINDOW_MS);
-          if (dbNow.getTime() >= lockDeadline.getTime()) {
+          if (current.isLocked) {
             throw new AttendanceDomainError(
               409,
               'ATTENDANCE_LOCKED',
@@ -443,12 +444,13 @@ export async function registerAttendanceRoutes(app: FastifyInstance): Promise<vo
           const eligibleRows = await tx
             .selectDistinct({ studentId: groupMemberships.studentId })
             .from(groupMemberships)
+            .innerJoin(lessons, eq(lessons.id, current.lessonId))
             .where(
               and(
                 eq(groupMemberships.groupId, current.groupId),
                 eq(groupMemberships.branchId, current.branchId),
                 inArray(groupMemberships.studentId, studentIds),
-                sql`tstzrange(${groupMemberships.effectiveFrom}, COALESCE(${groupMemberships.effectiveTo}, 'infinity'::timestamptz), '[)') && tstzrange(${current.scheduledStartAt.toISOString()}::timestamptz, ${current.scheduledEndAt.toISOString()}::timestamptz, '[)')`,
+                sql`tstzrange(${groupMemberships.effectiveFrom}, COALESCE(${groupMemberships.effectiveTo}, 'infinity'::timestamptz), '[)') && tstzrange(${lessons.scheduledStartAt}, ${lessons.scheduledEndAt}, '[)')`,
               ),
             );
 
