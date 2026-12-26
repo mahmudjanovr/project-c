@@ -2,6 +2,7 @@ import {
   bigserial,
   boolean,
   date,
+  foreignKey,
   index,
   jsonb,
   pgEnum,
@@ -9,6 +10,7 @@ import {
   text,
   time,
   timestamp,
+  unique,
   uuid,
 } from 'drizzle-orm/pg-core';
 
@@ -27,9 +29,13 @@ export type ScheduleDays = (typeof SCHEDULE_DAYS)[number];
 export const LESSON_STATUSES = ['SCHEDULED', 'COMPLETED', 'CANCELLED', 'RESCHEDULED'] as const;
 export type LessonStatus = (typeof LESSON_STATUSES)[number];
 
+export const ATTENDANCE_STATUSES = ['PRESENT', 'ABSENT', 'LATE', 'EXCUSED'] as const;
+export type AttendanceStatus = (typeof ATTENDANCE_STATUSES)[number];
+
 export const userRoleEnum = pgEnum('user_role', USER_ROLES);
 export const scheduleDaysEnum = pgEnum('schedule_days', SCHEDULE_DAYS);
 export const lessonStatusEnum = pgEnum('lesson_status', LESSON_STATUSES);
+export const attendanceStatusEnum = pgEnum('attendance_status', ATTENDANCE_STATUSES);
 
 export const branches = pgTable('branches', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -217,9 +223,45 @@ export const lessons = pgTable(
   (table) => [index('idx_lessons_group_date').on(table.groupId, table.lessonDate)],
 );
 
+export const attendance = pgTable(
+  'attendance',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    lessonId: uuid('lesson_id').notNull(),
+    groupId: uuid('group_id').notNull(),
+    branchId: uuid('branch_id').notNull(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'restrict' }),
+    status: attendanceStatusEnum('status').notNull(),
+    markedByUserId: uuid('marked_by_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique('attendance_lesson_student_unique').on(table.lessonId, table.studentId),
+    foreignKey({
+      name: 'attendance_group_branch_fk',
+      columns: [table.branchId, table.groupId],
+      foreignColumns: [groups.branchId, groups.id],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'attendance_lesson_group_fk',
+      columns: [table.groupId, table.lessonId],
+      foreignColumns: [lessons.groupId, lessons.id],
+    }).onDelete('restrict'),
+    index('idx_attendance_lesson_id').on(table.lessonId),
+    index('idx_attendance_student_group').on(table.studentId, table.groupId),
+    index('idx_attendance_branch_id').on(table.branchId),
+  ],
+);
+
 export type Subject = typeof subjects.$inferSelect;
 export type Group = typeof groups.$inferSelect;
 export type Student = typeof students.$inferSelect;
 export type GroupTeacherAssignment = typeof groupTeacherAssignments.$inferSelect;
 export type GroupMembership = typeof groupMemberships.$inferSelect;
 export type Lesson = typeof lessons.$inferSelect;
+export type Attendance = typeof attendance.$inferSelect;
