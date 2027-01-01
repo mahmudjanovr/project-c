@@ -671,7 +671,7 @@ describe('Coin Ledger Database Foundation (Migration 0013)', () => {
     }
   });
 
-  it('7. enforces strict append-only protection against UPDATE, DELETE, and TRUNCATE (even for admin)', async () => {
+  it('7. blocks ordinary UPDATE, DELETE, and TRUNCATE statements via append-only triggers (hard boundary is educore_app; superusers can bypass triggers)', async () => {
     const { lessonId, attendanceId } = await createLessonWithAttendance(ctx.adminPool, {
       branchId: fx.branchAId,
       groupId: fx.groupAId,

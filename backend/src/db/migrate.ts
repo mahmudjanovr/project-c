@@ -92,7 +92,8 @@ export async function applyMigrations(
         }
       }
 
-      // Grant append-only ledger tables if present (SELECT, INSERT only — no UPDATE, DELETE, TRUNCATE)
+      // Enforce runtime append-only privileges for educore_app (SELECT, INSERT only — UPDATE, DELETE, TRUNCATE revoked;
+      // paired with mutation triggers, while PostgreSQL superusers/owners can bypass triggers and are outside this boundary)
       const appendOnlyTables = ['coin_ledger_entries'];
       for (const tbl of appendOnlyTables) {
         const exists = await client.query<{ exists: boolean }>(

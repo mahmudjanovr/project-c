@@ -106,7 +106,10 @@ CREATE INDEX IF NOT EXISTS idx_coin_ledger_parent_entry_id
 CREATE INDEX IF NOT EXISTS idx_coin_ledger_teacher_id
   ON coin_ledger_entries (teacher_id);
 
--- Strict append-only protection: block UPDATE, DELETE, and TRUNCATE
+-- Append-only mutation triggers: block ordinary UPDATE, DELETE, and TRUNCATE statements.
+-- Hard enforcement applies to the non-superuser runtime role (educore_app), which also has
+-- UPDATE/DELETE/TRUNCATE privileges revoked in migrate.ts; PostgreSQL superusers and table
+-- owners can disable or bypass triggers and are outside this protection boundary.
 CREATE OR REPLACE FUNCTION prevent_coin_ledger_mutation()
 RETURNS trigger AS $$
 BEGIN
