@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import {
   bigserial,
   boolean,
@@ -12,6 +13,7 @@ import {
   time,
   timestamp,
   unique,
+  uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
 
@@ -270,6 +272,12 @@ export const attendance = pgTable(
   ],
 );
 
+// Authoritative SQL migrations: 0013_coin_ledger.sql and 0014_coin_ledger_read_indexes.sql.
+// SQL-only invariants not expressible or intentionally omitted here:
+// - CHECK constraints (amount/parent, non-self parent, key/hash/reason lengths) remain authoritative in SQL migrations.
+// - Append-only mutation triggers (UPDATE/DELETE/TRUNCATE) and business/deadline/assignment triggers are SQL-managed.
+// - Runtime educore_app privileges (SELECT, INSERT only) are managed through migrate.ts.
+// - Do not use `drizzle-kit push` or `drizzle-kit generate` as the migration mechanism.
 export const coinLedgerEntries = pgTable(
   'coin_ledger_entries',
   {
@@ -303,6 +311,25 @@ export const coinLedgerEntries = pgTable(
       table.attendanceId,
     ),
     foreignKey({
+      name: 'coin_ledger_parent_fk',
+      columns: [
+        table.parentEntryId,
+        table.branchId,
+        table.groupId,
+        table.lessonId,
+        table.studentId,
+        table.attendanceId,
+      ],
+      foreignColumns: [
+        table.id,
+        table.branchId,
+        table.groupId,
+        table.lessonId,
+        table.studentId,
+        table.attendanceId,
+      ],
+    }).onDelete('restrict'),
+    foreignKey({
       name: 'coin_ledger_group_branch_fk',
       columns: [table.branchId, table.groupId],
       foreignColumns: [groups.branchId, groups.id],
@@ -329,10 +356,26 @@ export const coinLedgerEntries = pgTable(
         attendance.studentId,
       ],
     }).onDelete('restrict'),
+    uniqueIndex('coin_ledger_one_earn_per_lesson_student')
+      .on(table.lessonId, table.studentId)
+      .where(sql`${table.entryType} = 'EARN'`),
     index('idx_coin_ledger_student_group').on(table.studentId, table.groupId),
     index('idx_coin_ledger_lesson_student').on(table.lessonId, table.studentId),
     index('idx_coin_ledger_branch_id').on(table.branchId),
+    index('idx_coin_ledger_parent_entry_id')
+      .on(table.parentEntryId)
+      .where(sql`${table.parentEntryId} IS NOT NULL`),
     index('idx_coin_ledger_teacher_id').on(table.teacherId),
+    index('idx_coin_ledger_student_history').on(
+      table.studentId.asc(),
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
+    index('idx_coin_ledger_group_history').on(
+      table.groupId.asc(),
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
   ],
 );
 
