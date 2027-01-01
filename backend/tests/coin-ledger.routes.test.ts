@@ -719,4 +719,369 @@ describe('EduCore — Coin Ledger HTTP API (Real PostgreSQL 16)', () => {
       expect(raw).not.toMatch(/SELECT |INSERT |UPDATE |coin_ledger_|pg_advisory|stack|\n\s*at\s+/i);
     }
   });
+
+  it('M3.2 READ AUTHORIZATION & BALANCE: enforces 4-role scopes, branch isolation, empty balance, and signed corrections', async () => {
+    const { adminPool } = pgCtx;
+    // Dedicated student with 0 history for empty-balance/history checks
+    const emptyStudentId = (
+      await adminPool.query<{ id: string }>(
+        `INSERT INTO students (branch_id, full_name) VALUES ($1, 'Empty Balance Student') RETURNING id`,
+        [branchAId],
+      )
+    ).rows[0]!.id;
+
+    // Unauthenticated rejected (401) across all 3 READ endpoints
+    for (const url of [
+      `/api/coins/students/${studentA1Id}/balance`,
+      `/api/coins/students/${studentA1Id}/history`,
+      `/api/coins/groups/${groupAId}/ledger`,
+    ]) {
+      const res = await app.inject({ method: 'GET', url });
+      expect(res.statusCode).toBe(401);
+    }
+
+    // Empty balance = 0 and empty history = { entries: [], nextCursor: null, hasMore: false }
+    const emptyBal = await app.inject({
+      method: 'GET',
+      url: `/api/coins/students/${emptyStudentId}/balance`,
+      headers: { cookie: branchAdminACookie },
+    });
+    expect(emptyBal.statusCode).toBe(200);
+    expect(emptyBal.json()).toEqual({ studentId: emptyStudentId, balance: 0 });
+
+    const emptyHist = await app.inject({
+      method: 'GET',
+      url: `/api/coins/students/${emptyStudentId}/history`,
+      headers: { cookie: branchAdminACookie },
+    });
+    expect(emptyHist.statusCode).toBe(200);
+    expect(emptyHist.json()).toEqual({ entries: [], nextCursor: null, hasMore: false });
+
+    // Create a fresh student in Branch A with EARN (+30) and signed corrections (+5, -8 -> effective 27)
+    const subjectAId = (
+      await adminPool.query<{ subject_id: string }>(`SELECT subject_id FROM groups WHERE id = $1`, [groupAId])
+    ).rows[0]!.subject_id;
+    const readStudentId = (
+      await adminPool.query<{ id: string }>(
+        `INSERT INTO students (branch_id, full_name) VALUES ($1, 'Read API Student') RETURNING id`,
+        [branchAId],
+      )
+    ).rows[0]!.id;
+    await adminPool.query(`ALTER TABLE group_memberships DISABLE TRIGGER gm_enforce_rules`);
+    try {
+      await adminPool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, now() - interval '3 days')`,
+        [branchAId, readStudentId, groupAId, subjectAId],
+      );
+    } finally {
+      await adminPool.query(`ALTER TABLE group_memberships ENABLE TRIGGER gm_enforce_rules`);
+    }
+
+    const lRead = await seedLessonWithAttendance({
+      branchId: branchAId,
+      groupId: groupAId,
+      studentId: readStudentId,
+      markerUserId: teacherA1Id,
+      offsetMinutesAgo: nextOffsetMinutes(),
+    });
+    await app.inject({
+      method: 'POST',
+      url: '/api/coins/earn',
+      headers: { origin: ALLOWED_ORIGIN, cookie: teacherA1Cookie, 'idempotency-key': uniqKey('r-earn') },
+      payload: { lessonId: lRead.lessonId, studentId: readStudentId, amount: 30 },
+    });
+    await app.inject({
+      method: 'POST',
+      url: '/api/coins/corrections',
+      headers: { origin: ALLOWED_ORIGIN, cookie: teacherA1Cookie, 'idempotency-key': uniqKey('r-c1') },
+      payload: { lessonId: lRead.lessonId, studentId: readStudentId, amountDelta: 5 },
+    });
+    await app.inject({
+      method: 'POST',
+      url: '/api/coins/corrections',
+      headers: { origin: ALLOWED_ORIGIN, cookie: teacherA1Cookie, 'idempotency-key': uniqKey('r-c2') },
+      payload: { lessonId: lRead.lessonId, studentId: readStudentId, amountDelta: -8 },
+    });
+
+    // SYSTEM_ADMIN and TOP_MANAGER can read across both Branch A and Branch B
+    for (const globalCookie of [sysAdminCookie, topManagerCookie]) {
+      const balA = await app.inject({
+        method: 'GET',
+        url: `/api/coins/students/${readStudentId}/balance`,
+        headers: { cookie: globalCookie },
+      });
+      expect(balA.statusCode).toBe(200);
+      expect(balA.json()).toEqual({ studentId: readStudentId, balance: 27 });
+
+      const balB = await app.inject({
+        method: 'GET',
+        url: `/api/coins/students/${studentBId}/balance`,
+        headers: { cookie: globalCookie },
+      });
+      expect(balB.statusCode).toBe(200);
+      expect(balB.json().balance).toBeGreaterThanOrEqual(30);
+
+      const grpB = await app.inject({
+        method: 'GET',
+        url: `/api/coins/groups/${groupBId}/ledger`,
+        headers: { cookie: globalCookie },
+      });
+      expect(grpB.statusCode).toBe(200);
+      expect(grpB.json().entries.length).toBeGreaterThan(0);
+    }
+
+    // BRANCH_ADMIN reads own branch, denied on cross-branch (uniform 404)
+    const baOwn = await app.inject({
+      method: 'GET',
+      url: `/api/coins/students/${readStudentId}/balance`,
+      headers: { cookie: branchAdminACookie },
+    });
+    expect(baOwn.statusCode).toBe(200);
+    expect(baOwn.json().balance).toBe(27);
+
+    const baCrossStudent = await app.inject({
+      method: 'GET',
+      url: `/api/coins/students/${studentBId}/balance`,
+      headers: { cookie: branchAdminACookie },
+    });
+    const baNonexistentStudent = await app.inject({
+      method: 'GET',
+      url: `/api/coins/students/${crypto.randomUUID()}/balance`,
+      headers: { cookie: branchAdminACookie },
+    });
+    expect(baCrossStudent.statusCode).toBe(404);
+    expect(baNonexistentStudent.statusCode).toBe(404);
+    expect(baCrossStudent.json()).toEqual(baNonexistentStudent.json());
+
+    const baCrossGroup = await app.inject({
+      method: 'GET',
+      url: `/api/coins/groups/${groupBId}/ledger`,
+      headers: { cookie: branchAdminACookie },
+    });
+    expect(baCrossGroup.statusCode).toBe(404);
+
+    // TEACHER reads authorized group, denied on unauthorized group (uniform 404)
+    const tOwnBal = await app.inject({
+      method: 'GET',
+      url: `/api/coins/students/${readStudentId}/balance?groupId=${groupAId}`,
+      headers: { cookie: teacherA1Cookie },
+    });
+    expect(tOwnBal.statusCode).toBe(200);
+    expect(tOwnBal.json().balance).toBe(27);
+
+    const tUnauthGroup = await app.inject({
+      method: 'GET',
+      url: `/api/coins/groups/${groupBId}/ledger`,
+      headers: { cookie: teacherA1Cookie },
+    });
+    expect(tUnauthGroup.statusCode).toBe(404);
+
+    const tUnauthStudent = await app.inject({
+      method: 'GET',
+      url: `/api/coins/students/${studentBId}/history`,
+      headers: { cookie: teacherA1Cookie },
+    });
+    expect(tUnauthStudent.statusCode).toBe(404);
+  });
+
+  it('M3.2 READ HISTORY, MICROSECOND CURSOR PAGINATION & SECURITY: preserves microsecond precision, validates params, and prevents leakage', async () => {
+    const { adminPool } = pgCtx;
+    const subjectAId = (
+      await adminPool.query<{ subject_id: string }>(`SELECT subject_id FROM groups WHERE id = $1`, [groupAId])
+    ).rows[0]!.subject_id;
+    const pagStudentId = (
+      await adminPool.query<{ id: string }>(
+        `INSERT INTO students (branch_id, full_name) VALUES ($1, 'Pagination Student') RETURNING id`,
+        [branchAId],
+      )
+    ).rows[0]!.id;
+    await adminPool.query(`ALTER TABLE group_memberships DISABLE TRIGGER gm_enforce_rules`);
+    try {
+      await adminPool.query(
+        `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+         VALUES ($1, $2, $3, $4, now() - interval '3 days')`,
+        [branchAId, pagStudentId, groupAId, subjectAId],
+      );
+    } finally {
+      await adminPool.query(`ALTER TABLE group_memberships ENABLE TRIGGER gm_enforce_rules`);
+    }
+
+    const lPag = await seedLessonWithAttendance({
+      branchId: branchAId,
+      groupId: groupAId,
+      studentId: pagStudentId,
+      markerUserId: teacherA1Id,
+      offsetMinutesAgo: nextOffsetMinutes(),
+    });
+
+    // Seed 4 entries:
+    // - Two with IDENTICAL microsecond timestamp (tests id DESC tie-breaker)
+    // - Two within the SAME millisecond, 200 microseconds apart (.123456Z vs .123256Z — proves microsecond preservation!)
+    const tsBase = '2027-01-01T12:00:00';
+    const earnId = (
+      await adminPool.query<{ id: string }>(
+        `INSERT INTO coin_ledger_entries (
+           entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+           teacher_id, amount_delta, idempotency_key, request_payload_hash, created_at
+         ) VALUES ('EARN', $1, $2, $3, $4, $5, $6, 10, $7, $8, $9::timestamptz)
+         RETURNING id`,
+        [
+          branchAId,
+          groupAId,
+          lPag.lessonId,
+          pagStudentId,
+          lPag.attendanceId,
+          teacherA1Id,
+          uniqKey('us-0'),
+          crypto.createHash('sha256').update('us-0').digest('hex'),
+          `${tsBase}.123256Z`,
+        ],
+      )
+    ).rows[0]!.id;
+
+    const corrUsHigh = (
+      await adminPool.query<{ id: string }>(
+        `INSERT INTO coin_ledger_entries (
+           entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+           teacher_id, amount_delta, parent_entry_id, idempotency_key, request_payload_hash, created_at
+         ) VALUES ('EARN_CORRECTION', $1, $2, $3, $4, $5, $6, 2, $7, $8, $9, $10::timestamptz)
+         RETURNING id`,
+        [
+          branchAId,
+          groupAId,
+          lPag.lessonId,
+          pagStudentId,
+          lPag.attendanceId,
+          teacherA1Id,
+          earnId,
+          uniqKey('us-1'),
+          crypto.createHash('sha256').update('us-1').digest('hex'),
+          `${tsBase}.123456Z`,
+        ],
+      )
+    ).rows[0]!.id;
+
+    const corrTie1 = (
+      await adminPool.query<{ id: string }>(
+        `INSERT INTO coin_ledger_entries (
+           entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+           teacher_id, amount_delta, parent_entry_id, idempotency_key, request_payload_hash, created_at
+         ) VALUES ('EARN_CORRECTION', $1, $2, $3, $4, $5, $6, 3, $7, $8, $9, $10::timestamptz)
+         RETURNING id`,
+        [
+          branchAId,
+          groupAId,
+          lPag.lessonId,
+          pagStudentId,
+          lPag.attendanceId,
+          teacherA1Id,
+          earnId,
+          uniqKey('us-2'),
+          crypto.createHash('sha256').update('us-2').digest('hex'),
+          `${tsBase}.500000Z`,
+        ],
+      )
+    ).rows[0]!.id;
+
+    const corrTie2 = (
+      await adminPool.query<{ id: string }>(
+        `INSERT INTO coin_ledger_entries (
+           entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+           teacher_id, amount_delta, parent_entry_id, idempotency_key, request_payload_hash, created_at
+         ) VALUES ('EARN_CORRECTION', $1, $2, $3, $4, $5, $6, 4, $7, $8, $9, $10::timestamptz)
+         RETURNING id`,
+        [
+          branchAId,
+          groupAId,
+          lPag.lessonId,
+          pagStudentId,
+          lPag.attendanceId,
+          teacherA1Id,
+          earnId,
+          uniqKey('us-3'),
+          crypto.createHash('sha256').update('us-3').digest('hex'),
+          `${tsBase}.500000Z`,
+        ],
+      )
+    ).rows[0]!.id;
+
+    // Traverse with limit=1 using opaque nextCursor round-trips — all 4 rows must appear in exact order without skip/dup
+    const traversed: Array<{ id: string; parentEntryId: string | null }> = [];
+    let cursor: string | null = null;
+    for (let step = 0; step < 10; step += 1) {
+      const qs: string = cursor
+        ? `?groupId=${groupAId}&limit=1&cursor=${encodeURIComponent(cursor)}`
+        : `?groupId=${groupAId}&limit=1`;
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/coins/students/${pagStudentId}/history${qs}`,
+        headers: { cookie: teacherA1Cookie },
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as {
+        entries: Array<{ id: string; parentEntryId: string | null }>;
+        nextCursor: string | null;
+        hasMore: boolean;
+      };
+      for (const entry of body.entries) {
+        expect(entry).not.toHaveProperty('idempotencyKey');
+        expect(entry).not.toHaveProperty('requestPayloadHash');
+        traversed.push({ id: entry.id, parentEntryId: entry.parentEntryId });
+      }
+      if (!body.hasMore) {
+        expect(body.nextCursor).toBeNull();
+        break;
+      }
+      expect(typeof body.nextCursor).toBe('string');
+      cursor = body.nextCursor;
+    }
+
+    const tieSorted = [corrTie1, corrTie2].sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+    expect(traversed.map((e) => e.id)).toEqual([...tieSorted, corrUsHigh, earnId]);
+    expect(traversed[2]?.parentEntryId).toBe(earnId);
+    expect(traversed[3]?.parentEntryId).toBeNull();
+
+    // Group ledger endpoint pagination & metadata check
+    const grpPage = await app.inject({
+      method: 'GET',
+      url: `/api/coins/groups/${groupAId}/ledger?limit=2`,
+      headers: { cookie: teacherA1Cookie },
+    });
+    expect(grpPage.statusCode).toBe(200);
+    expect(grpPage.json().entries).toHaveLength(2);
+    expect(grpPage.json().hasMore).toBe(true);
+    expect(grpPage.json().entries[0]).not.toHaveProperty('idempotencyKey');
+    expect(grpPage.json().entries[0]).not.toHaveProperty('requestPayloadHash');
+
+    // Malformed cursor -> 400 INVALID_CURSOR
+    for (const badCursor of ['!!!not-base64!!!', Buffer.from('{"bad":true}').toString('base64url')]) {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/coins/students/${pagStudentId}/history?cursor=${encodeURIComponent(badCursor)}`,
+        headers: { cookie: teacherA1Cookie },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toBe('INVALID_CURSOR');
+    }
+
+    // Invalid limit, bad UUID, and client scope override query params -> 400 VALIDATION_ERROR
+    for (const badUrl of [
+      `/api/coins/students/${pagStudentId}/history?limit=0`,
+      `/api/coins/students/${pagStudentId}/history?limit=101`,
+      `/api/coins/students/not-a-uuid/balance`,
+      `/api/coins/groups/not-a-uuid/ledger`,
+      `/api/coins/students/${pagStudentId}/balance?branchId=${branchBId}`,
+      `/api/coins/students/${pagStudentId}/history?teacherId=${teacherBId}`,
+      `/api/coins/groups/${groupAId}/ledger?role=SYSTEM_ADMIN`,
+    ]) {
+      const res = await app.inject({
+        method: 'GET',
+        url: badUrl,
+        headers: { cookie: teacherA1Cookie },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toBe('VALIDATION_ERROR');
+    }
+  });
 });
