@@ -10,7 +10,7 @@ Modular monolith. Server-side sessions, HttpOnly cookies, Argon2id, CSRF/Origin 
 ## How to work
 - One vertical slice at a time. Show a plan and wait for approval before writing code.
 - A step is done only when its tests pass against a real PostgreSQL. Never report a test as passed without running it.
-- Do not invent business rules or coin amounts. If a rule is missing, ask.
+- Do not invent business rules. If a rule is missing, ask.
 - No fake data in the UI. Demo data comes from a seed script.
 - No hardcoded passwords or secrets. Keep `.env.example` only.
 - Commit after every meaningful change (one migration, module or fix), not once per slice. Use Conventional Commits, in English.
@@ -60,20 +60,20 @@ Exactly four application roles (`MANAGER` is excluded):
 - `SPEND` and `REFUND` do not exist (no endpoint, permission, or UI).
 - `TEACHER` may issue `EARN` for any attendance status (`PRESENT`, `LATE`, `ABSENT`, `EXCUSED`) when an attendance record exists for that student in that lesson.
 - `EARN` is not permitted for `CANCELLED` or `RESCHEDULED` lessons.
-- `EARN` amount is an integer with minimum `0` and no maximum.
-- Each `(lesson, student)` has one effective `EARN` amount. Pre-deadline edits by `TEACHER` are stored as new append-only correction/adjustment ledger entries; original ledger entries are never updated, overwritten, or deleted.
-- `TEACHER` may issue or edit `EARN` until `scheduled_end_at + 24 hours` (Asia/Tashkent). Starting at the deadline, editing is prohibited.
-- Balance is kept per student per group (`group_id` on every ledger row) and calculated as the `SUM` of append-only ledger entries; there is no separate mutable balance source of truth.
+- The teacher chooses the `EARN` amount: an integer `>= 0` (zero is allowed; no maximum).
+- Each `(lesson, student)` has one effective `EARN` amount. Pre-deadline edits by `TEACHER` are stored as new append-only correction entries; existing ledger entries are never updated, overwritten, or deleted, and corrections cannot make the resulting balance negative.
+- `TEACHER` may issue or edit `EARN` strictly before `scheduled_end_at + 24 hours` (Asia/Tashkent). Starting at the deadline, coin operations are permanently locked.
+- Balance is kept per student per group (`group_id` on every ledger row) and derived from `SUM(amount_delta)` over append-only ledger entries; there is no mutable cached balance.
 - `EARN` idempotency keys are unique within `TEACHER` scope: repeating the same key with the same payload returns the previous result; reusing the same key with a different payload returns HTTP `409`.
-- Student branch/group transfers do not alter historical ledger provenance (`branch_id`, `group_id`); historical coin transactions remain preserved and coins are never counted twice.
+- Historical branch/group provenance (`branch_id`, `group_id`) is preserved in ledger entries; student transfers must not cause historical coins to be counted twice. Student transfers remain outside the scope of this Coin Ledger implementation.
 
 ## Attendance
 - Statuses: PRESENT, ABSENT, LATE, EXCUSED.
 - Only TEACHER and the relevant branch's BRANCH_ADMIN may mark and edit attendance. SYSTEM_ADMIN and TOP_MANAGER do not mark or edit ordinary attendance.
-- Attendance remains editable until 24 hours after the lesson's `scheduled_end_at` (Asia/Tashkent); starting at the deadline, attendance and related coin records are permanently locked. No automatic finalization job is required.
-- Missing attendance stays unmarked (never auto-converted to ABSENT). No post-deadline attendance edits or coin adjustments.
+- Attendance is editable from `scheduled_start_at` until strictly before `scheduled_end_at + 24 hours` (Asia/Tashkent); starting at the deadline, attendance and related coin operations are permanently locked.
+- There is no automatic attendance finalization job and no automatic attendance-based coin issuance.
+- Missing attendance stays unmarked (never auto-converted to ABSENT). Attendance records are never silently overwritten or deleted; every pre-deadline edit is audited.
 - Percentage = (PRESENT + LATE) / (PRESENT + LATE + ABSENT). Zero denominator = N/A.
-- Every pre-deadline edit is audited.
 
 ## Database invariants (enforce in PostgreSQL, not only in code)
 - Cross-branch teacher, student, and subject assignments are blocked in PostgreSQL.
@@ -84,7 +84,7 @@ Exactly four application roles (`MANAGER` is excluded):
 
 ## Not decided yet: ask before implementing
 - Any non-attendance EARN mechanisms.
-- Transfer activation date, cancellation, cross-subject transfer rules, and whether old-group coins move or remain frozen on activation.
+- Student transfer lifecycle rules (activation date, cancellation, cross-subject transfers) — outside the scope of the Coin Ledger implementation; historical coin ledger provenance is always preserved.
 - Coins of a student removed without transfer.
 - Policy for referencing inactive branches/subjects/teachers/students/groups.
 
