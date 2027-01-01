@@ -92,6 +92,24 @@ export async function applyMigrations(
         }
       }
 
+      // Grant append-only ledger tables if present (SELECT, INSERT only — no UPDATE, DELETE, TRUNCATE)
+      const appendOnlyTables = ['coin_ledger_entries'];
+      for (const tbl of appendOnlyTables) {
+        const exists = await client.query<{ exists: boolean }>(
+          `SELECT EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = 'public' AND table_name = $1
+          ) AS exists`,
+          [tbl],
+        );
+        if (exists.rows[0]?.exists) {
+          await client.query(`
+            REVOKE ALL ON TABLE "${tbl}" FROM ${escapedRole};
+            GRANT SELECT, INSERT ON TABLE "${tbl}" TO ${escapedRole};
+          `);
+        }
+      }
+
       // Grant EXECUTE on lock_group_lesson_batch helper if present (Migration 0009+)
       const fnExists = await client.query<{ exists: boolean }>(
         `SELECT EXISTS (

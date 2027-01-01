@@ -2700,7 +2700,7 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
       );
 
       const applied = await applyMigrations(adminDatabaseUrl, appRole);
-      expect(applied).toEqual(['0012_phase1_attendance.sql']);
+      expect(applied).toContain('0012_phase1_attendance.sql');
 
       // 1. Enum values
       const enumRes = await adminPool.query<{ enumlabel: string }>(
@@ -2791,6 +2791,93 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
         can_select: true,
         can_insert: true,
         can_update: true,
+        can_delete: false,
+        can_truncate: false,
+      });
+    });
+  });
+
+  it('Migration 0013 upgrade: creates coin_ledger_entries enum, constraints, indexes, triggers, and append-only educore_app grants from 0012', async () => {
+    await withTempPgAtMigration('0012_phase1_attendance.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      const appRole = 'educore_app';
+      await adminPool.query(
+        `CREATE ROLE "${appRole}" LOGIN PASSWORD 'TempUpgradePass123!' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`,
+      );
+
+      const applied = await applyMigrations(adminDatabaseUrl, appRole);
+      expect(applied).toEqual(['0013_coin_ledger.sql']);
+
+      // 1. Enum values (only EARN and EARN_CORRECTION; no SPEND/REFUND)
+      const enumRes = await adminPool.query<{ enumlabel: string }>(
+        `SELECT e.enumlabel
+           FROM pg_enum e
+           JOIN pg_type t ON t.oid = e.enumtypid
+          WHERE t.typname = 'coin_ledger_entry_type'
+          ORDER BY e.enumsortorder`,
+      );
+      expect(enumRes.rows.map((r) => r.enumlabel)).toEqual(['EARN', 'EARN_CORRECTION']);
+
+      // 2. Constraints on coin_ledger_entries and attendance
+      const conRes = await adminPool.query<{ conname: string; convalidated: boolean }>(
+        `SELECT conname, convalidated
+           FROM pg_constraint
+          WHERE conname IN (
+            'attendance_provenance_unique',
+            'coin_ledger_entry_amount_parent_check',
+            'coin_ledger_teacher_idempotency_unique',
+            'coin_ledger_provenance_unique',
+            'coin_ledger_parent_fk',
+            'coin_ledger_group_branch_fk',
+            'coin_ledger_lesson_group_fk',
+            'coin_ledger_attendance_fk'
+          )
+          ORDER BY conname`,
+      );
+      expect(conRes.rows).toHaveLength(8);
+      for (const row of conRes.rows) {
+        expect(row.convalidated).toBe(true);
+      }
+
+      // 3. Triggers on coin_ledger_entries
+      const trigRes = await adminPool.query<{ tgname: string; tgenabled: string }>(
+        `SELECT tgname, tgenabled
+           FROM pg_trigger
+          WHERE tgrelid = 'public.coin_ledger_entries'::regclass
+            AND NOT tgisinternal
+          ORDER BY tgname`,
+      );
+      expect(trigRes.rows.map((r) => r.tgname)).toEqual([
+        'coin_ledger_enforce_rules',
+        'coin_ledger_no_truncate',
+        'coin_ledger_no_update_delete',
+      ]);
+      for (const row of trigRes.rows) {
+        expect(row.tgenabled).toBe('O');
+      }
+
+      // 4. Append-only grants for educore_app: SELECT, INSERT only (NO UPDATE, DELETE, TRUNCATE, or PUBLIC SELECT)
+      const privRes = await adminPool.query<{
+        public_select: boolean;
+        can_select: boolean;
+        can_insert: boolean;
+        can_update: boolean;
+        can_delete: boolean;
+        can_truncate: boolean;
+      }>(
+        `SELECT
+           has_table_privilege('public', 'public.coin_ledger_entries', 'SELECT') AS public_select,
+           has_table_privilege($1, 'public.coin_ledger_entries', 'SELECT') AS can_select,
+           has_table_privilege($1, 'public.coin_ledger_entries', 'INSERT') AS can_insert,
+           has_table_privilege($1, 'public.coin_ledger_entries', 'UPDATE') AS can_update,
+           has_table_privilege($1, 'public.coin_ledger_entries', 'DELETE') AS can_delete,
+           has_table_privilege($1, 'public.coin_ledger_entries', 'TRUNCATE') AS can_truncate`,
+        [appRole],
+      );
+      expect(privRes.rows[0]).toEqual({
+        public_select: false,
+        can_select: true,
+        can_insert: true,
+        can_update: false,
         can_delete: false,
         can_truncate: false,
       });
