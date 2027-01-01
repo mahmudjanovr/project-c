@@ -216,6 +216,20 @@ BEGIN
     RAISE EXCEPTION 'CROSS_BRANCH_COIN_LEDGER_TEACHER' USING ERRCODE = '23514';
   END IF;
 
+  -- 3b. Verify teacher has an active assignment to NEW.group_id at current wall-clock time.
+  -- Serialized with concurrent group_teacher_assignments INSERT/UPDATE via 1003(group_id) (migration 0008).
+  PERFORM 1
+    FROM group_teacher_assignments gta
+   WHERE gta.group_id = NEW.group_id
+     AND gta.teacher_id = NEW.teacher_id
+     AND gta.effective_from <= clock_timestamp()
+     AND (gta.effective_to IS NULL OR gta.effective_to > clock_timestamp())
+   LIMIT 1;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'COIN_LEDGER_TEACHER_NOT_ASSIGNED_TO_GROUP' USING ERRCODE = '23514';
+  END IF;
+
   -- 4. For EARN_CORRECTION, verify parent is an original EARN with matching provenance
   --    and that the resulting effective amount for (lesson_id, student_id) remains >= 0.
   IF NEW.entry_type = 'EARN_CORRECTION' THEN

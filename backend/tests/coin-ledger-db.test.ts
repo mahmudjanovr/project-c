@@ -7,11 +7,14 @@ interface Fixture {
   branchAId: string;
   branchBId: string;
   subjectAId: string;
+  subjectA2Id: string;
   subjectBId: string;
   groupAId: string;
+  groupA2Id: string;
   groupBId: string;
   teacherA1Id: string;
   teacherA2Id: string;
+  teacherA3Id: string;
   teacherBId: string;
   branchAdminAId: string;
   systemAdminId: string;
@@ -126,11 +129,16 @@ describe('Coin Ledger Database Foundation (Migration 0013)', () => {
       `INSERT INTO subjects (branch_id, name) VALUES ($1, 'Matematika') RETURNING id`,
       [branchAId],
     );
+    const subjectA2 = await adminPool.query<{ id: string }>(
+      `INSERT INTO subjects (branch_id, name) VALUES ($1, 'Fizika') RETURNING id`,
+      [branchAId],
+    );
     const subjectB = await adminPool.query<{ id: string }>(
       `INSERT INTO subjects (branch_id, name) VALUES ($1, 'Matematika') RETURNING id`,
       [branchBId],
     );
     const subjectAId = subjectA.rows[0]!.id;
+    const subjectA2Id = subjectA2.rows[0]!.id;
     const subjectBId = subjectB.rows[0]!.id;
 
     const groupA = await adminPool.query<{ id: string }>(
@@ -138,12 +146,18 @@ describe('Coin Ledger Database Foundation (Migration 0013)', () => {
        VALUES ($1, $2, 'Math-A1', 'ODD', '09:00', '10:30') RETURNING id`,
       [branchAId, subjectAId],
     );
+    const groupA2 = await adminPool.query<{ id: string }>(
+      `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+       VALUES ($1, $2, 'Physics-A2', 'EVEN', '11:00', '12:30') RETURNING id`,
+      [branchAId, subjectA2Id],
+    );
     const groupB = await adminPool.query<{ id: string }>(
       `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
        VALUES ($1, $2, 'Math-B1', 'EVEN', '09:00', '10:30') RETURNING id`,
       [branchBId, subjectBId],
     );
     const groupAId = groupA.rows[0]!.id;
+    const groupA2Id = groupA2.rows[0]!.id;
     const groupBId = groupB.rows[0]!.id;
 
     const insertUser = async (
@@ -164,6 +178,7 @@ describe('Coin Ledger Database Foundation (Migration 0013)', () => {
 
     const teacherA1Id = await insertUser('teacher.a1@educore.uz', 'Teacher A1', 'TEACHER', branchAId);
     const teacherA2Id = await insertUser('teacher.a2@educore.uz', 'Teacher A2', 'TEACHER', branchAId);
+    const teacherA3Id = await insertUser('teacher.a3@educore.uz', 'Teacher A3', 'TEACHER', branchAId);
     const teacherBId = await insertUser('teacher.b@educore.uz', 'Teacher B', 'TEACHER', branchBId);
     const branchAdminAId = await insertUser('admin.a@educore.uz', 'Branch Admin A', 'BRANCH_ADMIN', branchAId);
     const systemAdminId = await insertUser('sysadmin@educore.uz', 'System Admin', 'SYSTEM_ADMIN', null);
@@ -209,15 +224,40 @@ describe('Coin Ledger Database Foundation (Migration 0013)', () => {
       await adminPool.query(`ALTER TABLE group_memberships ENABLE TRIGGER gm_enforce_rules`);
     }
 
+    // Assign active teachers to their groups (teacherA1 -> groupA, teacherA2 -> groupA2, teacherB -> groupB; teacherA3 unassigned)
+    await adminPool.query(`ALTER TABLE group_teacher_assignments DISABLE TRIGGER gta_enforce_rules`);
+    try {
+      await adminPool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+         VALUES ($1, $2, now() - interval '3 days')`,
+        [groupAId, teacherA1Id],
+      );
+      await adminPool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+         VALUES ($1, $2, now() - interval '3 days')`,
+        [groupA2Id, teacherA2Id],
+      );
+      await adminPool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from)
+         VALUES ($1, $2, now() - interval '3 days')`,
+        [groupBId, teacherBId],
+      );
+    } finally {
+      await adminPool.query(`ALTER TABLE group_teacher_assignments ENABLE TRIGGER gta_enforce_rules`);
+    }
+
     fx = {
       branchAId,
       branchBId,
       subjectAId,
+      subjectA2Id,
       subjectBId,
       groupAId,
+      groupA2Id,
       groupBId,
       teacherA1Id,
       teacherA2Id,
+      teacherA3Id,
       teacherBId,
       branchAdminAId,
       systemAdminId,
@@ -1337,7 +1377,14 @@ describe('Coin Ledger Database Foundation (Migration 0013)', () => {
       ),
     ).rejects.toMatchObject({ code: '23505' });
 
-    // Different teacher, same key -> ALLOWED (unique per teacher_id)
+    // Different teacher (assigned to groupB), same key -> ALLOWED (unique per teacher_id)
+    const idemLessonB = await createLessonWithAttendance(ctx.adminPool, {
+      branchId: fx.branchBId,
+      groupId: fx.groupBId,
+      studentId: fx.studentBId,
+      markerUserId: fx.teacherBId,
+      offsetMinutesAgo: nextOffsetMinutes(),
+    });
     const otherTeacherRes = await ctx.appConn.pool.query<{ id: string }>(
       `INSERT INTO coin_ledger_entries (
          entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
@@ -1345,12 +1392,12 @@ describe('Coin Ledger Database Foundation (Migration 0013)', () => {
        ) VALUES ('EARN', $1, $2, $3, $4, $5, $6, 20, $7, $8)
        RETURNING id`,
       [
-        fx.branchAId,
-        fx.groupAId,
-        idemLesson2.lessonId,
-        fx.studentA3Id,
-        idemLesson2.attendanceId,
-        fx.teacherA2Id,
+        fx.branchBId,
+        fx.groupBId,
+        idemLessonB.lessonId,
+        fx.studentBId,
+        idemLessonB.attendanceId,
+        fx.teacherBId,
         sharedKey,
         sha256('payload-B'),
       ],
@@ -1435,4 +1482,211 @@ describe('Coin Ledger Database Foundation (Migration 0013)', () => {
     );
     expect(finalSum.rows[0]?.total).toBe('4');
   });
+
+  it('13. H2 regression: enforces active teacher-group assignment for EARN and EARN_CORRECTION', async () => {
+    // 13a. Active assigned teacher (teacherA1 -> groupA) succeeds for EARN
+    const lActive = await createLessonWithAttendance(ctx.adminPool, {
+      branchId: fx.branchAId,
+      groupId: fx.groupAId,
+      studentId: fx.studentA1Id,
+      markerUserId: fx.teacherA1Id,
+      offsetMinutesAgo: nextOffsetMinutes(),
+    });
+    const earnRes = await ctx.appConn.pool.query<{ id: string }>(
+      `INSERT INTO coin_ledger_entries (
+         entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+         teacher_id, amount_delta, idempotency_key, request_payload_hash
+       ) VALUES ('EARN', $1, $2, $3, $4, $5, $6, 15, $7, $8)
+       RETURNING id`,
+      [
+        fx.branchAId,
+        fx.groupAId,
+        lActive.lessonId,
+        fx.studentA1Id,
+        lActive.attendanceId,
+        fx.teacherA1Id,
+        uniqKey('h2-active-earn'),
+        sha256('h2-active-earn'),
+      ],
+    );
+    const earnId = earnRes.rows[0]!.id;
+    expect(earnId).toBeTruthy();
+
+    // 13b. Same-branch teacher without any assignment (teacherA3) is rejected for EARN
+    const lUnassigned = await createLessonWithAttendance(ctx.adminPool, {
+      branchId: fx.branchAId,
+      groupId: fx.groupAId,
+      studentId: fx.studentA2Id,
+      markerUserId: fx.teacherA1Id,
+      offsetMinutesAgo: nextOffsetMinutes(),
+    });
+    await expect(
+      ctx.appConn.pool.query(
+        `INSERT INTO coin_ledger_entries (
+           entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+           teacher_id, amount_delta, idempotency_key, request_payload_hash
+         ) VALUES ('EARN', $1, $2, $3, $4, $5, $6, 10, $7, $8)`,
+        [
+          fx.branchAId,
+          fx.groupAId,
+          lUnassigned.lessonId,
+          fx.studentA2Id,
+          lUnassigned.attendanceId,
+          fx.teacherA3Id,
+          uniqKey('h2-unassigned-earn'),
+          sha256('h2-unassigned-earn'),
+        ],
+      ),
+    ).rejects.toMatchObject({
+      code: '23514',
+      message: expect.stringMatching(/COIN_LEDGER_TEACHER_NOT_ASSIGNED_TO_GROUP/),
+    });
+
+    // 13c. Same-branch teacher assigned to another group (teacherA2 -> groupA2) is rejected for groupA
+    await expect(
+      ctx.appConn.pool.query(
+        `INSERT INTO coin_ledger_entries (
+           entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+           teacher_id, amount_delta, idempotency_key, request_payload_hash
+         ) VALUES ('EARN', $1, $2, $3, $4, $5, $6, 10, $7, $8)`,
+        [
+          fx.branchAId,
+          fx.groupAId,
+          lUnassigned.lessonId,
+          fx.studentA2Id,
+          lUnassigned.attendanceId,
+          fx.teacherA2Id,
+          uniqKey('h2-other-group-earn'),
+          sha256('h2-other-group-earn'),
+        ],
+      ),
+    ).rejects.toMatchObject({
+      code: '23514',
+      message: expect.stringMatching(/COIN_LEDGER_TEACHER_NOT_ASSIGNED_TO_GROUP/),
+    });
+
+    // 13d. Unassigned teacher's EARN_CORRECTION on an existing EARN is rejected
+    await expect(
+      ctx.appConn.pool.query(
+        `INSERT INTO coin_ledger_entries (
+           entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+           teacher_id, amount_delta, parent_entry_id, idempotency_key, request_payload_hash
+         ) VALUES ('EARN_CORRECTION', $1, $2, $3, $4, $5, $6, -5, $7, $8, $9)`,
+        [
+          fx.branchAId,
+          fx.groupAId,
+          lActive.lessonId,
+          fx.studentA1Id,
+          lActive.attendanceId,
+          fx.teacherA3Id,
+          earnId,
+          uniqKey('h2-unassigned-corr'),
+          sha256('h2-unassigned-corr'),
+        ],
+      ),
+    ).rejects.toMatchObject({
+      code: '23514',
+      message: expect.stringMatching(/COIN_LEDGER_TEACHER_NOT_ASSIGNED_TO_GROUP/),
+    });
+
+    // 13e & 13f. Expired assignment and future assignment on a dedicated group are both rejected
+    const tempGroupRes = await ctx.adminPool.query<{ id: string }>(
+      `INSERT INTO groups (branch_id, subject_id, name, schedule_days, start_time, end_time)
+       VALUES ($1, $2, 'Math-Temp-H2', 'ODD', '14:00', '15:30') RETURNING id`,
+      [fx.branchAId, fx.subjectA2Id],
+    );
+    const tempGroupId = tempGroupRes.rows[0]!.id;
+
+    await adminEnrollStudent(ctx.adminPool, fx.branchAId, fx.studentA3Id, tempGroupId, fx.subjectA2Id);
+
+    const lTemp = await createLessonWithAttendance(ctx.adminPool, {
+      branchId: fx.branchAId,
+      groupId: tempGroupId,
+      studentId: fx.studentA3Id,
+      markerUserId: fx.branchAdminAId,
+      offsetMinutesAgo: nextOffsetMinutes(),
+    });
+
+    // Insert expired assignment for teacherA3 (ended 1 minute ago) and future assignment for teacherA2 (starts in 1 hour)
+    await ctx.adminPool.query(`ALTER TABLE group_teacher_assignments DISABLE TRIGGER gta_enforce_rules`);
+    try {
+      await ctx.adminPool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from, effective_to)
+         VALUES ($1, $2, now() - interval '2 days', now() - interval '1 minute')`,
+        [tempGroupId, fx.teacherA3Id],
+      );
+      await ctx.adminPool.query(
+        `INSERT INTO group_teacher_assignments (group_id, teacher_id, effective_from, effective_to)
+         VALUES ($1, $2, now() + interval '1 hour', NULL)`,
+        [tempGroupId, fx.teacherA2Id],
+      );
+    } finally {
+      await ctx.adminPool.query(`ALTER TABLE group_teacher_assignments ENABLE TRIGGER gta_enforce_rules`);
+    }
+
+    // Expired assignment -> REJECTED
+    await expect(
+      ctx.appConn.pool.query(
+        `INSERT INTO coin_ledger_entries (
+           entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+           teacher_id, amount_delta, idempotency_key, request_payload_hash
+         ) VALUES ('EARN', $1, $2, $3, $4, $5, $6, 10, $7, $8)`,
+        [
+          fx.branchAId,
+          tempGroupId,
+          lTemp.lessonId,
+          fx.studentA3Id,
+          lTemp.attendanceId,
+          fx.teacherA3Id,
+          uniqKey('h2-expired-assign'),
+          sha256('h2-expired-assign'),
+        ],
+      ),
+    ).rejects.toMatchObject({
+      code: '23514',
+      message: expect.stringMatching(/COIN_LEDGER_TEACHER_NOT_ASSIGNED_TO_GROUP/),
+    });
+
+    // Future assignment -> REJECTED
+    await expect(
+      ctx.appConn.pool.query(
+        `INSERT INTO coin_ledger_entries (
+           entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+           teacher_id, amount_delta, idempotency_key, request_payload_hash
+         ) VALUES ('EARN', $1, $2, $3, $4, $5, $6, 10, $7, $8)`,
+        [
+          fx.branchAId,
+          tempGroupId,
+          lTemp.lessonId,
+          fx.studentA3Id,
+          lTemp.attendanceId,
+          fx.teacherA2Id,
+          uniqKey('h2-future-assign'),
+          sha256('h2-future-assign'),
+        ],
+      ),
+    ).rejects.toMatchObject({
+      code: '23514',
+      message: expect.stringMatching(/COIN_LEDGER_TEACHER_NOT_ASSIGNED_TO_GROUP/),
+    });
+  });
 });
+
+async function adminEnrollStudent(
+  pool: pg.Pool,
+  branchId: string,
+  studentId: string,
+  groupId: string,
+  subjectId: string,
+): Promise<void> {
+  await pool.query(`ALTER TABLE group_memberships DISABLE TRIGGER gm_enforce_rules`);
+  try {
+    await pool.query(
+      `INSERT INTO group_memberships (branch_id, student_id, group_id, subject_id, effective_from)
+       VALUES ($1, $2, $3, $4, now() - interval '3 days')`,
+      [branchId, studentId, groupId, subjectId],
+    );
+  } finally {
+    await pool.query(`ALTER TABLE group_memberships ENABLE TRIGGER gm_enforce_rules`);
+  }
+}
