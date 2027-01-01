@@ -2805,7 +2805,7 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
       );
 
       const applied = await applyMigrations(adminDatabaseUrl, appRole);
-      expect(applied).toEqual(['0013_coin_ledger.sql']);
+      expect(applied).toContain('0013_coin_ledger.sql');
 
       // 1. Enum values (only EARN and EARN_CORRECTION; no SPEND/REFUND)
       const enumRes = await adminPool.query<{ enumlabel: string }>(
@@ -2881,6 +2881,57 @@ describe('EduCore Phase 1 — Migration Upgrade Safety (Real PostgreSQL 16)', ()
         can_delete: false,
         can_truncate: false,
       });
+    });
+  });
+
+  it('Migration 0014 upgrade: adds composite student/group history read indexes idempotently from 0013', async () => {
+    await withTempPgAtMigration('0013_coin_ledger.sql', async ({ adminPool, adminDatabaseUrl }) => {
+      const appRole = 'educore_app';
+      await adminPool.query(
+        `CREATE ROLE "${appRole}" LOGIN PASSWORD 'TempUpgradePass123!' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`,
+      );
+
+      const applied = await applyMigrations(adminDatabaseUrl, appRole);
+      expect(applied).toEqual(['0014_coin_ledger_read_indexes.sql']);
+
+      // Re-running applyMigrations is idempotent (already tracked in schema_migrations)
+      const secondRun = await applyMigrations(adminDatabaseUrl, appRole);
+      expect(secondRun).toEqual([]);
+
+      const tracked = await adminPool.query<{ filename: string }>(
+        `SELECT filename FROM schema_migrations WHERE filename = '0014_coin_ledger_read_indexes.sql'`,
+      );
+      expect(tracked.rowCount).toBe(1);
+
+      // Verify both indexes exist, are valid, and have exact column order and DESC ordering
+      const idxRes = await adminPool.query<{
+        indexname: string;
+        indisvalid: boolean;
+        indexdef: string;
+      }>(
+        `SELECT
+           c.relname AS indexname,
+           i.indisvalid,
+           pg_get_indexdef(i.indexrelid) AS indexdef
+         FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+         WHERE c.relname IN (
+           'idx_coin_ledger_student_history',
+           'idx_coin_ledger_group_history'
+         )
+         ORDER BY c.relname`,
+      );
+
+      expect(idxRes.rows).toHaveLength(2);
+      const byName = new Map(idxRes.rows.map((r) => [r.indexname, r]));
+
+      const groupIdx = byName.get('idx_coin_ledger_group_history');
+      expect(groupIdx?.indisvalid).toBe(true);
+      expect(groupIdx?.indexdef).toContain('(group_id, created_at DESC, id DESC)');
+
+      const studentIdx = byName.get('idx_coin_ledger_student_history');
+      expect(studentIdx?.indisvalid).toBe(true);
+      expect(studentIdx?.indexdef).toContain('(student_id, created_at DESC, id DESC)');
     });
   });
 
