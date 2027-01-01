@@ -863,13 +863,12 @@ describe('Coin Ledger Database Foundation (Migration 0013)', () => {
   });
 
   it('10. enforces exclusive 24-hour deadline boundary with PostgreSQL microsecond precision', async () => {
-    // Use a single transaction per boundary case so PostgreSQL now() is frozen at exact microsecond precision.
     const client = await ctx.adminPool.connect();
     try {
-      // Case A: 1 microsecond BEFORE deadline (now() < scheduled_end_at + 24 hours) -> ALLOWED
+      // Case A: Just BEFORE wall-clock deadline (clock_timestamp() < scheduled_end_at + 24 hours) -> ALLOWED
       await client.query('BEGIN');
       const beforeRes = await client.query<{ lesson_id: string }>(
-        `WITH t AS (SELECT now() - interval '24 hours' + interval '1 microsecond' AS end_at)
+        `WITH t AS (SELECT clock_timestamp() - interval '24 hours' + interval '500 milliseconds' AS end_at)
          INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at, status)
          SELECT
            $1,
@@ -935,11 +934,11 @@ describe('Coin Ledger Database Foundation (Migration 0013)', () => {
       expect(beforeCorr.rows[0]?.id).toBeTruthy();
       await client.query('ROLLBACK');
 
-      // Case B: EXACTLY AT deadline (now() = scheduled_end_at + 24 hours) -> REJECTED (exclusive boundary)
+      // Case B: AT deadline (clock_timestamp() >= scheduled_end_at + 24 hours) -> REJECTED (exclusive boundary)
       await client.query('BEGIN');
       // Insert lesson & attendance bypassing attendance deadline trigger ONLY to set up exact-deadline state
       const exactLessonRes = await client.query<{ id: string }>(
-        `WITH t AS (SELECT now() - interval '24 hours' AS end_at)
+        `WITH t AS (SELECT clock_timestamp() - interval '24 hours' AS end_at)
          INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at, status)
          SELECT
            $1,
@@ -986,10 +985,10 @@ describe('Coin Ledger Database Foundation (Migration 0013)', () => {
       ).rejects.toThrow(/Coin ledger is locked at scheduled_end_at \+ 24 hours/);
       await client.query('ROLLBACK');
 
-      // Case C: 1 microsecond AFTER deadline (now() > scheduled_end_at + 24 hours) -> REJECTED for both EARN and EARN_CORRECTION
+      // Case C: 1 microsecond AFTER deadline (clock_timestamp() > scheduled_end_at + 24 hours) -> REJECTED for EARN_CORRECTION
       await client.query('BEGIN');
       const afterLessonRes = await client.query<{ id: string }>(
-        `WITH t AS (SELECT now() - interval '24 hours' - interval '1 microsecond' AS end_at)
+        `WITH t AS (SELECT clock_timestamp() - interval '24 hours' - interval '1 microsecond' AS end_at)
          INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at, status)
          SELECT
            $1,
@@ -1056,6 +1055,137 @@ describe('Coin Ledger Database Foundation (Migration 0013)', () => {
           ],
         ),
       ).rejects.toThrow(/Coin ledger is locked at scheduled_end_at \+ 24 hours/);
+      await client.query('ROLLBACK');
+    } finally {
+      client.release();
+    }
+  });
+
+  it('10b. H1 regression: rejects EARN and EARN_CORRECTION when transaction starts before deadline but inserts after wall-clock deadline', async () => {
+    // Create a lesson whose 24-hour deadline is 150ms in the future from now, with attendance and an initial EARN
+    const setupRes = await ctx.adminPool.query<{ lesson_id: string; scheduled_end_at: string }>(
+      `WITH t AS (SELECT clock_timestamp() - interval '24 hours' + interval '150 milliseconds' AS end_at)
+       INSERT INTO lessons (group_id, lesson_date, scheduled_start_at, scheduled_end_at, status)
+       SELECT
+         $1,
+         (end_at AT TIME ZONE 'Asia/Tashkent')::date,
+         GREATEST(
+           (date_trunc('day', end_at AT TIME ZONE 'Asia/Tashkent') AT TIME ZONE 'Asia/Tashkent'),
+           end_at - interval '10 seconds'
+         ),
+         end_at,
+         'COMPLETED'
+       FROM t
+       RETURNING id AS lesson_id, scheduled_end_at`,
+      [fx.groupAId],
+    );
+    const lessonId = setupRes.rows[0]!.lesson_id;
+
+    // Two students with attendance on this lesson: studentA1 for EARN test, studentA2 for EARN_CORRECTION test
+    const att1Res = await ctx.adminPool.query<{ id: string }>(
+      `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+       VALUES ($1, $2, $3, $4, 'PRESENT', $5)
+       RETURNING id`,
+      [lessonId, fx.groupAId, fx.branchAId, fx.studentA1Id, fx.teacherA1Id],
+    );
+    const att2Res = await ctx.adminPool.query<{ id: string }>(
+      `INSERT INTO attendance (lesson_id, group_id, branch_id, student_id, status, marked_by_user_id)
+       VALUES ($1, $2, $3, $4, 'PRESENT', $5)
+       RETURNING id`,
+      [lessonId, fx.groupAId, fx.branchAId, fx.studentA2Id, fx.teacherA1Id],
+    );
+    const att1Id = att1Res.rows[0]!.id;
+    const att2Id = att2Res.rows[0]!.id;
+
+    const initialEarnRes = await ctx.appConn.pool.query<{ id: string }>(
+      `INSERT INTO coin_ledger_entries (
+         entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+         teacher_id, amount_delta, idempotency_key, request_payload_hash
+       ) VALUES ('EARN', $1, $2, $3, $4, $5, $6, 10, $7, $8)
+       RETURNING id`,
+      [
+        fx.branchAId,
+        fx.groupAId,
+        lessonId,
+        fx.studentA2Id,
+        att2Id,
+        fx.teacherA1Id,
+        uniqKey('h1-initial-earn'),
+        sha256('h1-initial-earn'),
+      ],
+    );
+    const parentEarnId = initialEarnRes.rows[0]!.id;
+
+    const client = await ctx.appConn.pool.connect();
+    try {
+      // Begin transaction BEFORE the deadline
+      await client.query('BEGIN');
+
+      // Wait ~220ms inside the open transaction so wall-clock time crosses scheduled_end_at + 24 hours
+      await client.query('SELECT pg_sleep(0.22)');
+
+      // Prove the old now()-based trigger WOULD have allowed the insert, while wall-clock has passed the deadline
+      const timingRes = await client.query<{
+        tx_start_before_deadline: boolean;
+        wall_clock_at_or_after_deadline: boolean;
+      }>(
+        `SELECT
+           (now() < scheduled_end_at + interval '24 hours') AS tx_start_before_deadline,
+           (clock_timestamp() >= scheduled_end_at + interval '24 hours') AS wall_clock_at_or_after_deadline
+         FROM lessons
+         WHERE id = $1`,
+        [lessonId],
+      );
+      expect(timingRes.rows[0]).toEqual({
+        tx_start_before_deadline: true,
+        wall_clock_at_or_after_deadline: true,
+      });
+
+      // Valid EARN INSERT must be rejected despite transaction starting before deadline
+      await client.query('SAVEPOINT sp_earn');
+      await expect(
+        client.query(
+          `INSERT INTO coin_ledger_entries (
+             entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+             teacher_id, amount_delta, idempotency_key, request_payload_hash
+           ) VALUES ('EARN', $1, $2, $3, $4, $5, $6, 15, $7, $8)`,
+          [
+            fx.branchAId,
+            fx.groupAId,
+            lessonId,
+            fx.studentA1Id,
+            att1Id,
+            fx.teacherA1Id,
+            uniqKey('h1-late-earn'),
+            sha256('h1-late-earn'),
+          ],
+        ),
+      ).rejects.toThrow(/Coin ledger is locked at scheduled_end_at \+ 24 hours/);
+      await client.query('ROLLBACK TO SAVEPOINT sp_earn');
+
+      // Valid EARN_CORRECTION INSERT must also be rejected despite transaction starting before deadline
+      await client.query('SAVEPOINT sp_corr');
+      await expect(
+        client.query(
+          `INSERT INTO coin_ledger_entries (
+             entry_type, branch_id, group_id, lesson_id, student_id, attendance_id,
+             teacher_id, amount_delta, parent_entry_id, idempotency_key, request_payload_hash
+           ) VALUES ('EARN_CORRECTION', $1, $2, $3, $4, $5, $6, -5, $7, $8, $9)`,
+          [
+            fx.branchAId,
+            fx.groupAId,
+            lessonId,
+            fx.studentA2Id,
+            att2Id,
+            fx.teacherA1Id,
+            parentEarnId,
+            uniqKey('h1-late-corr'),
+            sha256('h1-late-corr'),
+          ],
+        ),
+      ).rejects.toThrow(/Coin ledger is locked at scheduled_end_at \+ 24 hours/);
+      await client.query('ROLLBACK TO SAVEPOINT sp_corr');
+
       await client.query('ROLLBACK');
     } finally {
       client.release();

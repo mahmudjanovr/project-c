@@ -172,8 +172,10 @@ BEGIN
       USING ERRCODE = '23514';
   END IF;
 
-  -- Exclusive boundary: operations at or after scheduled_end_at + 24 hours are prohibited
-  IF now() >= v_scheduled_end_at + INTERVAL '24 hours' THEN
+  -- Exclusive boundary: operations at or after scheduled_end_at + 24 hours are prohibited.
+  -- Uses clock_timestamp() after acquiring 1003 -> 1001 -> 1002 locks so transactions opened
+  -- before the deadline cannot bypass the lock after real wall-clock time crosses it.
+  IF clock_timestamp() >= v_scheduled_end_at + INTERVAL '24 hours' THEN
     RAISE EXCEPTION 'Coin ledger is locked at scheduled_end_at + 24 hours'
       USING ERRCODE = '55000';
   END IF;
