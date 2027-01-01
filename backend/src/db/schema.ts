@@ -1,14 +1,19 @@
+import { sql } from 'drizzle-orm';
 import {
   bigserial,
   boolean,
   date,
+  foreignKey,
   index,
+  integer,
   jsonb,
   pgEnum,
   pgTable,
   text,
   time,
   timestamp,
+  unique,
+  uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
 
@@ -27,9 +32,17 @@ export type ScheduleDays = (typeof SCHEDULE_DAYS)[number];
 export const LESSON_STATUSES = ['SCHEDULED', 'COMPLETED', 'CANCELLED', 'RESCHEDULED'] as const;
 export type LessonStatus = (typeof LESSON_STATUSES)[number];
 
+export const ATTENDANCE_STATUSES = ['PRESENT', 'ABSENT', 'LATE', 'EXCUSED'] as const;
+export type AttendanceStatus = (typeof ATTENDANCE_STATUSES)[number];
+
+export const COIN_LEDGER_ENTRY_TYPES = ['EARN', 'EARN_CORRECTION'] as const;
+export type CoinLedgerEntryType = (typeof COIN_LEDGER_ENTRY_TYPES)[number];
+
 export const userRoleEnum = pgEnum('user_role', USER_ROLES);
 export const scheduleDaysEnum = pgEnum('schedule_days', SCHEDULE_DAYS);
 export const lessonStatusEnum = pgEnum('lesson_status', LESSON_STATUSES);
+export const attendanceStatusEnum = pgEnum('attendance_status', ATTENDANCE_STATUSES);
+export const coinLedgerEntryTypeEnum = pgEnum('coin_ledger_entry_type', COIN_LEDGER_ENTRY_TYPES);
 
 export const branches = pgTable('branches', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -217,9 +230,160 @@ export const lessons = pgTable(
   (table) => [index('idx_lessons_group_date').on(table.groupId, table.lessonDate)],
 );
 
+export const attendance = pgTable(
+  'attendance',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    lessonId: uuid('lesson_id').notNull(),
+    groupId: uuid('group_id').notNull(),
+    branchId: uuid('branch_id').notNull(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'restrict' }),
+    status: attendanceStatusEnum('status').notNull(),
+    markedByUserId: uuid('marked_by_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique('attendance_lesson_student_unique').on(table.lessonId, table.studentId),
+    unique('attendance_provenance_unique').on(
+      table.id,
+      table.branchId,
+      table.groupId,
+      table.lessonId,
+      table.studentId,
+    ),
+    foreignKey({
+      name: 'attendance_group_branch_fk',
+      columns: [table.branchId, table.groupId],
+      foreignColumns: [groups.branchId, groups.id],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'attendance_lesson_group_fk',
+      columns: [table.groupId, table.lessonId],
+      foreignColumns: [lessons.groupId, lessons.id],
+    }).onDelete('restrict'),
+    index('idx_attendance_lesson_id').on(table.lessonId),
+    index('idx_attendance_student_group').on(table.studentId, table.groupId),
+    index('idx_attendance_branch_id').on(table.branchId),
+  ],
+);
+
+// Authoritative SQL migrations: 0013_coin_ledger.sql and 0014_coin_ledger_read_indexes.sql.
+// SQL-only invariants not expressible or intentionally omitted here:
+// - CHECK constraints (amount/parent, non-self parent, key/hash/reason lengths) remain authoritative in SQL migrations.
+// - Append-only mutation triggers (UPDATE/DELETE/TRUNCATE) and business/deadline/assignment triggers are SQL-managed.
+// - Runtime educore_app privileges (SELECT, INSERT only) are managed through migrate.ts.
+// - Do not use `drizzle-kit push` or `drizzle-kit generate` as the migration mechanism.
+export const coinLedgerEntries = pgTable(
+  'coin_ledger_entries',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    entryType: coinLedgerEntryTypeEnum('entry_type').notNull(),
+    branchId: uuid('branch_id').notNull(),
+    groupId: uuid('group_id').notNull(),
+    lessonId: uuid('lesson_id').notNull(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => students.id, { onDelete: 'restrict' }),
+    attendanceId: uuid('attendance_id').notNull(),
+    teacherId: uuid('teacher_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    amountDelta: integer('amount_delta').notNull(),
+    parentEntryId: uuid('parent_entry_id'),
+    idempotencyKey: text('idempotency_key').notNull(),
+    requestPayloadHash: text('request_payload_hash').notNull(),
+    reason: text('reason'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique('coin_ledger_teacher_idempotency_unique').on(table.teacherId, table.idempotencyKey),
+    unique('coin_ledger_provenance_unique').on(
+      table.id,
+      table.branchId,
+      table.groupId,
+      table.lessonId,
+      table.studentId,
+      table.attendanceId,
+    ),
+    foreignKey({
+      name: 'coin_ledger_parent_fk',
+      columns: [
+        table.parentEntryId,
+        table.branchId,
+        table.groupId,
+        table.lessonId,
+        table.studentId,
+        table.attendanceId,
+      ],
+      foreignColumns: [
+        table.id,
+        table.branchId,
+        table.groupId,
+        table.lessonId,
+        table.studentId,
+        table.attendanceId,
+      ],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'coin_ledger_group_branch_fk',
+      columns: [table.branchId, table.groupId],
+      foreignColumns: [groups.branchId, groups.id],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'coin_ledger_lesson_group_fk',
+      columns: [table.groupId, table.lessonId],
+      foreignColumns: [lessons.groupId, lessons.id],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'coin_ledger_attendance_fk',
+      columns: [
+        table.attendanceId,
+        table.branchId,
+        table.groupId,
+        table.lessonId,
+        table.studentId,
+      ],
+      foreignColumns: [
+        attendance.id,
+        attendance.branchId,
+        attendance.groupId,
+        attendance.lessonId,
+        attendance.studentId,
+      ],
+    }).onDelete('restrict'),
+    uniqueIndex('coin_ledger_one_earn_per_lesson_student')
+      .on(table.lessonId, table.studentId)
+      .where(sql`${table.entryType} = 'EARN'`),
+    index('idx_coin_ledger_student_group').on(table.studentId, table.groupId),
+    index('idx_coin_ledger_lesson_student').on(table.lessonId, table.studentId),
+    index('idx_coin_ledger_branch_id').on(table.branchId),
+    index('idx_coin_ledger_parent_entry_id')
+      .on(table.parentEntryId)
+      .where(sql`${table.parentEntryId} IS NOT NULL`),
+    index('idx_coin_ledger_teacher_id').on(table.teacherId),
+    index('idx_coin_ledger_student_history').on(
+      table.studentId.asc(),
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
+    index('idx_coin_ledger_group_history').on(
+      table.groupId.asc(),
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
+  ],
+);
+
 export type Subject = typeof subjects.$inferSelect;
 export type Group = typeof groups.$inferSelect;
 export type Student = typeof students.$inferSelect;
 export type GroupTeacherAssignment = typeof groupTeacherAssignments.$inferSelect;
 export type GroupMembership = typeof groupMemberships.$inferSelect;
 export type Lesson = typeof lessons.$inferSelect;
+export type Attendance = typeof attendance.$inferSelect;
+export type CoinLedgerEntry = typeof coinLedgerEntries.$inferSelect;

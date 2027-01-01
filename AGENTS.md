@@ -10,7 +10,7 @@ Modular monolith. Server-side sessions, HttpOnly cookies, Argon2id, CSRF/Origin 
 ## How to work
 - One vertical slice at a time. Show a plan and wait for approval before writing code.
 - A step is done only when its tests pass against a real PostgreSQL. Never report a test as passed without running it.
-- Do not invent business rules or coin amounts. If a rule is missing, ask.
+- Do not invent business rules. If a rule is missing, ask.
 - No fake data in the UI. Demo data comes from a seed script.
 - No hardcoded passwords or secrets. Keep `.env.example` only.
 - Commit after every meaningful change (one migration, module or fix), not once per slice. Use Conventional Commits, in English.
@@ -51,37 +51,46 @@ Exactly four application roles (`MANAGER` is excluded):
 - TEACHER cannot add, remove or transfer students.
 - Teacher assignment, group membership, and branch membership history is never deleted.
 
-## Coins (EARN-only)
-- Coin economy is strictly EARN-only. There is NO SPEND functionality, endpoint, permission, or UI.
-- Balance is kept per student per group: every ledger row has `group_id`.
-- Append-only ledger. Balance = SUM(amount). Prevent duplicate issuance with idempotency keys and unique business keys.
-- Transfer: coins in the old group are temporarily blocked until the transfer activates; historical coin transactions remain preserved and coins are never counted twice.
+## Coin Ledger
+- Staff permissions (all roles have READ within their own authorization scope):
+  - `SYSTEM_ADMIN`: READ only (all branches).
+  - `TOP_MANAGER`: READ only (all branches).
+  - `BRANCH_ADMIN`: READ only (own branch).
+  - `TEACHER`: READ + EARN (own branch, assigned groups only).
+- `SPEND` and `REFUND` do not exist (no endpoint, permission, or UI).
+- `TEACHER` may issue `EARN` for any attendance status (`PRESENT`, `LATE`, `ABSENT`, `EXCUSED`) when an attendance record exists for that student in that lesson.
+- `EARN` is not permitted for `CANCELLED` or `RESCHEDULED` lessons.
+- The teacher chooses the `EARN` amount: an integer `>= 0` (zero is allowed; no maximum).
+- Each `(lesson, student)` has one effective `EARN` amount. Pre-deadline edits by `TEACHER` are stored as new append-only correction entries; existing ledger entries are never updated, overwritten, or deleted, and corrections cannot make the resulting balance negative.
+- `TEACHER` may issue or edit `EARN` strictly before `scheduled_end_at + 24 hours` (Asia/Tashkent). Starting at the deadline, coin operations are permanently locked.
+- Balance is kept per student per group (`group_id` on every ledger row) and derived from `SUM(amount_delta)` over append-only ledger entries; there is no mutable cached balance.
+- `EARN` idempotency keys are unique within `TEACHER` scope: repeating the same key with the same payload returns the previous result; reusing the same key with a different payload returns HTTP `409`.
+- Historical branch/group provenance (`branch_id`, `group_id`) is preserved in ledger entries; student transfers must not cause historical coins to be counted twice. Student transfers remain outside the scope of this Coin Ledger implementation.
 
 ## Attendance
 - Statuses: PRESENT, ABSENT, LATE, EXCUSED.
-- Only TEACHER and the relevant branch's BRANCH_ADMIN may mark and edit attendance. SYSTEM_ADMIN does not mark or edit ordinary attendance.
-- Attendance remains editable until 24 hours after the lesson's `scheduled_end_at` (Asia/Tashkent).
-- At the 24-hour deadline, the system performs one finalization attempt: reads final attendance, issues attendance-based coin transactions once, and permanently locks attendance and related coin records.
-- Missing attendance stays unmarked (never auto-converted to ABSENT). No post-deadline retries, corrections, or coin adjustments.
+- Only TEACHER and the relevant branch's BRANCH_ADMIN may mark and edit attendance. SYSTEM_ADMIN and TOP_MANAGER do not mark or edit ordinary attendance.
+- Attendance is editable from `scheduled_start_at` until strictly before `scheduled_end_at + 24 hours` (Asia/Tashkent); starting at the deadline, attendance and related coin operations are permanently locked.
+- There is no automatic attendance finalization job and no automatic attendance-based coin issuance.
+- Missing attendance stays unmarked (never auto-converted to ABSENT). Attendance records are never silently overwritten or deleted; every pre-deadline edit is audited.
 - Percentage = (PRESENT + LATE) / (PRESENT + LATE + ABSENT). Zero denominator = N/A.
-- Every pre-deadline edit is audited.
 
 ## Database invariants (enforce in PostgreSQL, not only in code)
 - Cross-branch teacher, student, and subject assignments are blocked in PostgreSQL.
-- Lock applies after the 24-hour finalization deadline; finalized attendance and coin records are permanently immutable.
+- Lock applies at the 24-hour deadline (`scheduled_end_at + 24 hours`); post-deadline attendance edits and coin adjustments are blocked, and ledger entries are permanently immutable.
 - Lesson date and group are immutable. No DELETE on subjects, groups, students, memberships, teacher assignments, lessons, attendance, ledger, or audit.
 - `audit_logs` blocks UPDATE, DELETE, and TRUNCATE.
 - The app connects with a role that cannot UPDATE, DELETE, or TRUNCATE the ledger or audit tables.
 
 ## Not decided yet: ask before implementing
-- Exact coin amounts for PRESENT/LATE and any non-attendance EARN mechanisms.
-- Transfer activation date, cancellation, cross-subject transfer rules, and whether old-group coins move or remain frozen on activation.
+- Any non-attendance EARN mechanisms.
+- Student transfer lifecycle rules (activation date, cancellation, cross-subject transfers) — outside the scope of the Coin Ledger implementation; historical coin ledger provenance is always preserved.
 - Coins of a student removed without transfer.
 - Policy for referencing inactive branches/subjects/teachers/students/groups.
 
 ## Design
 - A working tool, not a generic dashboard. The attendance screen looks like a class register.
-- Finalized/locked lessons visibly locked; only lessons within the 24-hour post-end window (Asia/Tashkent) stay open. Keyboard: J/K move, P/A/L/E mark.
+- Locked lessons visibly locked; only lessons within the 24-hour post-end window (Asia/Tashkent) stay open. Keyboard: J/K move, P/A/L/E mark.
 - No gradient washes, emoji, identical card grids or decorative labels.
 - Gold color is used for coins only.
 

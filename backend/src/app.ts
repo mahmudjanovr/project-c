@@ -2,9 +2,11 @@ import cookie from '@fastify/cookie';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { AppEnv } from './config/env.js';
 import type { DbClient } from './db/client.js';
+import { registerAttendanceRoutes } from './modules/attendance/attendance.routes.js';
 import { registerAuditRoutes } from './modules/audit/audit.routes.js';
 import { registerAuthRoutes } from './modules/auth/auth.routes.js';
 import { registerBranchRoutes } from './modules/branches/branches.routes.js';
+import { registerCoinLedgerRoutes } from './modules/coins/coin-ledger.routes.js';
 import { registerGroupRoutes } from './modules/groups/groups.routes.js';
 import { registerLessonRoutes } from './modules/lessons/lessons.routes.js';
 import { registerStudentRoutes } from './modules/students/students.routes.js';
@@ -61,6 +63,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   await registerStudentRoutes(app);
   await registerGroupRoutes(app);
   await registerLessonRoutes(app);
+  await registerAttendanceRoutes(app);
+  await registerCoinLedgerRoutes(app);
 
   return app;
 }
